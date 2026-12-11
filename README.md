@@ -51,12 +51,15 @@ tambahkan:
 | Secret | Isi |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Token bot Telegram (dari @BotFather) |
-| `OUTRO_DRIVE_URL` | (Opsional) Link folder outro default, dipakai hanya bila topik belum menyimpan link sendiri |
+| `OUTRO_DRIVE_URL` | (Opsional) Link folder outro default, dipakai hanya bila payload tidak membawa `outro_url` |
+| `WORKER_URL` | URL Worker (mis. `https://tele-stitcher-bridge.<subdomain>.workers.dev`), tujuan sinkronisasi `used_files` |
+| `MARK_USED_SECRET` | Secret bersama endpoint `POST /mark-used`; nilainya sama dengan secret Worker |
 
-Data per-video (`chat_id`, `thread_id`, `file_id`, `hook_text`,
-`outro_drive_url`) dikirim lewat `client_payload` dari Worker, bukan dari
-secrets. `file_id`, chat ID, dan link outro di-mask di log workflow agar
-tidak tampil di log publik.
+Data per-batch (`chat_id`, `thread_id`, `topic_key`, `count`,
+`used_files`, `main_url`, `outro_url`) dikirim lewat `client_payload`
+dari Worker, bukan dari secrets. Chat ID, topic key, dan link folder
+di-mask di log workflow agar tidak tampil di log publik. Workflow tidak
+lagi memakai `FILE_ID`.
 
 ### 3. Cloudflare Worker
 
@@ -69,6 +72,7 @@ Worker membutuhkan variabel/secrets berikut:
 | `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
+| `MARK_USED_SECRET` | secret | Secret endpoint `POST /mark-used`; samakan dengan secret GitHub `MARK_USED_SECRET` |
 | `OUTRO_STORE` | KV binding | KV namespace penyimpan state JSON per topik, key `topic:chat_id:thread_id` (`general` untuk chat tanpa topik) |
 
 Buat KV namespace-nya, isi `id`-nya di `worker/wrangler.toml`, lalu deploy:
@@ -79,6 +83,7 @@ npx wrangler kv namespace create OUTRO_STORE
 # ganti REPLACE_WITH_KV_NAMESPACE_ID di wrangler.toml dengan id hasilnya
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put GITHUB_PAT
+npx wrangler secret put MARK_USED_SECRET
 npx wrangler deploy
 ```
 
@@ -178,7 +183,12 @@ dikirim langsung ke chat dibalas panduan singkat tanpa diproses.
   diunduh, bot mengirim pesan error yang jelas ke chat dan workflow
   berhenti dengan status gagal.
 
-> Catatan: Worker kini hanya memakai alur folder Drive + `buatkan
-> video`. Konsumsi batch (`count`/`main_url`/`used_files`) di
-> `scripts/process_videos.py` adalah pembangunan berikutnya; sampai
-> itu selesai, dispatch batch belum menghasilkan render dari folder.
+- Batch anti-duplikat: skrip mengunduh folder Video Utama dan Outro,
+  mengecualikan file yang ada di `used_files`, lalu memproses sebanyak
+  `count` video belum terpakai (atau sebanyak stok yang tersedia bila
+  kurang, dengan peringatan sisa stok; berhenti dengan pesan jelas
+  bila stok 0). Setiap video yang selesai terkirim dilaporkan ke
+  Worker lewat `POST /mark-used` agar `used_files` di KV ter-update
+  dan file yang sama tidak terpakai ulang di batch berikutnya. Pesan
+  status progres diperbarui per video (`idx/total`) dan ditutup
+  ringkasan selesai beserta sisa stok.

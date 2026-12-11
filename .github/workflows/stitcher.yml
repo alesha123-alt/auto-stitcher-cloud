@@ -22,16 +22,22 @@ jobs:
       - name: Instal dependensi Python
         run: pip install gdown requests
 
-      - name: Render dan kirim video ke Telegram
+      - name: Render batch dan kirim video ke Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          OUTRO_DRIVE_URL: ${{ github.event.client_payload.outro_drive_url || secrets.OUTRO_DRIVE_URL }}
+          MAIN_URL: ${{ github.event.client_payload.main_url }}
+          OUTRO_URL: ${{ github.event.client_payload.outro_url || github.event.client_payload.outro_drive_url || secrets.OUTRO_DRIVE_URL }}
+          COUNT: ${{ github.event.client_payload.count || '1' }}
+          USED_FILES: ${{ toJSON(github.event.client_payload.used_files) }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
-          FILE_ID: ${{ github.event.client_payload.file_id }}
+          TOPIC_KEY: ${{ github.event.client_payload.topic_key }}
           HOOK_TEXT: ${{ github.event.client_payload.hook_text }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          MARK_USED_SECRET: ${{ secrets.MARK_USED_SECRET }}
         run: |
           echo "::add-mask::$CHAT_ID"
-          echo "::add-mask::$FILE_ID"
-          if [ -n "$OUTRO_DRIVE_URL" ]; then echo "::add-mask::$OUTRO_DRIVE_URL"; fi
+          if [ -n "$MAIN_URL" ]; then echo "::add-mask::$MAIN_URL"; fi
+          if [ -n "$OUTRO_URL" ]; then echo "::add-mask::$OUTRO_URL"; fi
+          if [ -n "$TOPIC_KEY" ]; then echo "::add-mask::$TOPIC_KEY"; fi
           python scripts/process_videos.py

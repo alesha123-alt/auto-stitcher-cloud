@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """
-Auto-Stitcher Cloud — pipeline render video otomatis.
+Auto-Stitcher Cloud — pipeline render video otomatis (batch Google Drive).
 
 Alur:
-  Video utama dikirim langsung sebagai file video di Telegram
-    -> unduh dari Telegram Bot API (getFile, maks. 20 MB)
-  Klip outro diambil dari folder Google Drive (gdown)
-    -> gabungkan video utama dengan potongan acak 3 detik dari outro
-    -> kirim hasil MP4 kembali ke Telegram (sendVideo)
+  Worker mengirim repository_dispatch render_batch berisi folder
+  Video Utama (main_url), folder Video Akhir/Outro (outro_url), jumlah
+  video (count), dan daftar file terpakai (used_files)
+    -> unduh kedua folder Google Drive (gdown)
+    -> ambil count video utama yang belum terpakai (anti-duplikat)
+    -> gabungkan tiap video utama dengan potongan acak 3 detik outro
+    -> kirim tiap hasil MP4 ke Telegram (sendVideo)
+    -> laporkan file baru terpakai ke Worker (POST /mark-used) agar
+       used_files di KV ter-update
 
 Environment variables:
   TELEGRAM_BOT_TOKEN  (wajib)  token bot Telegram
   CHAT_ID             (wajib)  chat tujuan hasil render
-  THREAD_ID           (opsional, string angka) message_thread_id topik forum
-  FILE_ID             (wajib)  file_id video utama dari Telegram
-  OUTRO_DRIVE_URL     link folder Google Drive berisi klip outro (>3 detik);
-                      berasal dari folder aset topik yang disimpan Worker di
-                      KV, atau fallback secret GitHub. Boleh kosong -> skrip
-                      mengirim pesan error agar pengguna mengirim link folder
-                      Drive ke topik tersebut terlebih dahulu
-  HOOK_TEXT           (opsional) caption video; ditempel hanya pada klip utama
-                                 bila terisi, dilewati sepenuhnya bila kosong
+  THREAD_ID           (opsional) message_thread_id topik forum; kosong
+                      atau "general" berarti tanpa topik
+  MAIN_URL            (wajib)  link folder Google Drive video utama
+  OUTRO_URL           (wajib)  link folder Google Drive klip outro
+                      (fallback: OUTRO_DRIVE_URL)
+  COUNT               (opsional, default 1) jumlah video, bilangan
+                      bulat 1..30
+  USED_FILES          (opsional) JSON array nama/path file video utama
+                      yang sudah terpakai
+  TOPIC_KEY           (opsional) key KV topik untuk sinkronisasi
+                      used_files, mis. "topic:-100xxx:123"
+  WORKER_URL          (opsional) URL Worker untuk POST /mark-used
+  MARK_USED_SECRET    (opsional) secret header X-Mark-Used-Secret
+  HOOK_TEXT           (opsional) teks hook; ditempel hanya pada klip
+                      utama bila terisi, dilewati bila kosong
 """
 
+import json
 import os
 import random
 import shutil
@@ -41,20 +52,27 @@ import requests
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 THREAD_ID_RAW = os.environ.get("THREAD_ID", "").strip()
-FILE_ID = os.environ.get("FILE_ID", "").strip()
-OUTRO_DRIVE_URL = os.environ.get("OUTRO_DRIVE_URL", "").strip()
+MAIN_URL = (
+    os.environ.get("MAIN_URL", "").strip()
+    or os.environ.get("MAIN_DRIVE_URL", "").strip()
+)
+OUTRO_URL = (
+    os.environ.get("OUTRO_URL", "").strip()
+    or os.environ.get("OUTRO_DRIVE_URL", "").strip()
+)
+COUNT_RAW = os.environ.get("COUNT", "1").strip()
+USED_FILES_RAW = os.environ.get("USED_FILES", "").strip()
+TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
+WORKER_URL = os.environ.get("WORKER_URL", "").strip()
+MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
 HOOK_TEXT = os.environ.get("HOOK_TEXT", "").strip()
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 
 BASE_DIR = Path("workspace")
 MAIN_DIR = BASE_DIR / "main"
-MAIN_VIDEO_PATH = MAIN_DIR / "input.mp4"
 OUTRO_DIR = BASE_DIR / "outro"
 OUTPUT_DIR = BASE_DIR / "output"
-
-# Bot API hanya dapat mengunduh file hingga 20 MB untuk bot.
-MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
 
 # Bot API hanya dapat mengirim video hingga 50 MB via sendVideo.
 MAX_TELEGRAM_SEND_BYTES = 50 * 1024 * 1024
@@ -257,18 +275,23 @@ def fail_with_telegram(message):
 # Unduh & pencarian file
 # ---------------------------------------------------------------------------
 
+SEND_MAIN_LINK_HINT = (
+    "Ketik /utama di topik ini untuk menyetel folder Google Drive "
+    "Video Utama terlebih dahulu, lalu ketik buatkan video lagi."
+)
+
 SEND_OUTRO_LINK_HINT = (
-    "Kirim link folder Google Drive berisi klip outro ke topik ini "
-    "terlebih dahulu, lalu kirim ulang videonya."
+    "Ketik /outro di topik ini untuk menyetel folder Google Drive "
+    "Video Akhir (Outro) terlebih dahulu, lalu ketik buatkan video lagi."
 )
 
 
-def download_drive_folder(url, output_dir, label):
+def download_drive_folder(url, output_dir, label, hint=SEND_OUTRO_LINK_HINT):
     """
     Unduh isi folder Google Drive apa pun nama foldernya ke output_dir.
 
-    Isi lama output_dir dibersihkan dulu agar kandidat outro tidak
-    tercampur sisa unduhan sebelumnya. Gagal -> error Telegram + exit(1).
+    Isi lama output_dir dibersihkan dulu agar kandidat tidak tercampur
+    sisa unduhan sebelumnya. Gagal -> error Telegram + exit(1).
     """
     if output_dir.exists():
         shutil.rmtree(output_dir)
@@ -283,119 +306,86 @@ def download_drive_folder(url, output_dir, label):
         )
     except Exception as exc:  # gdown dapat melempar berbagai jenis error
         fail_with_telegram(
-            f"Gagal mengunduh folder {label} dari Google Drive: {exc}. "
-            f"{SEND_OUTRO_LINK_HINT}"
+            f"Gagal mengunduh folder {label} dari Google Drive: {exc}. {hint}"
         )
         return  # tidak tercapai, untuk penenang linter
     if not result:
         fail_with_telegram(
             f"Folder {label} kosong atau tidak dapat diakses. "
             "Pastikan link folder Google Drive benar dan dibagikan "
-            f"dengan akses 'siapa saja yang memiliki link'. {SEND_OUTRO_LINK_HINT}"
+            f"dengan akses 'siapa saja yang memiliki link'. {hint}"
         )
 
 
-def download_main_video_from_telegram():
-    """
-    Unduh video utama dari Telegram Bot API ke workspace/main/input.mp4.
-
-    Gagal (getFile error, unduhan error, atau ukuran >20 MB) -> pesan
-    error jelas ke Telegram lalu keluar dengan sys.exit(1).
-    """
-    MAIN_DIR.mkdir(parents=True, exist_ok=True)
-    print("[download] Meminta file video utama dari Telegram (getFile) ...", flush=True)
-
+def parse_count():
+    """Baca COUNT sebagai bilangan bulat 1..30; tidak valid -> error."""
     try:
-        response = requests.get(
-            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/getFile",
-            params={"file_id": FILE_ID},
+        count = int(COUNT_RAW)
+    except (TypeError, ValueError):
+        fail_with_telegram(
+            f"Jumlah video (count) tidak valid: {COUNT_RAW!r}. "
+            "Jumlah harus bilangan bulat antara 1 sampai 30."
+        )
+        return 1  # tidak tercapai
+    if count < 1 or count > 30:
+        fail_with_telegram(
+            f"Jumlah video (count) tidak valid: {count}. "
+            "Jumlah harus bilangan bulat antara 1 sampai 30."
+        )
+    return count
+
+
+def parse_used_files():
+    """Baca USED_FILES sebagai set id file; JSON rusak -> set kosong."""
+    if not USED_FILES_RAW:
+        return set()
+    try:
+        parsed = json.loads(USED_FILES_RAW)
+    except (TypeError, ValueError) as exc:
+        print(f"[batch] USED_FILES bukan JSON valid ({exc}); diabaikan.", flush=True)
+        return set()
+    if not isinstance(parsed, list):
+        print("[batch] USED_FILES bukan JSON array; diabaikan.", flush=True)
+        return set()
+    return {str(item) for item in parsed}
+
+
+def file_id_for(path, root):
+    """ID stabil file relatif terhadap root unduhan, mis. 'sub/clip.mp4'."""
+    return Path(path).relative_to(root).as_posix()
+
+
+def report_used_files(newly_used):
+    """
+    Laporkan file baru terpakai ke Worker (POST /mark-used).
+
+    Mengembalikan "ok", "failed", atau "skipped" (WORKER_URL/TOPIC_KEY
+    belum dikonfigurasi). Kegagalan sinkronisasi tidak menggagalkan
+    render yang sudah terkirim.
+    """
+    if not WORKER_URL or not TOPIC_KEY:
+        return "skipped"
+    headers = {"Content-Type": "application/json"}
+    if MARK_USED_SECRET:
+        headers["X-Mark-Used-Secret"] = MARK_USED_SECRET
+    try:
+        response = requests.post(
+            f"{WORKER_URL.rstrip('/')}/mark-used",
+            json={"topic_key": TOPIC_KEY, "used_files": list(newly_used)},
+            headers=headers,
             timeout=30,
         )
+        if response.status_code != 200:
+            print(
+                f"[mark-used] Gagal: HTTP {response.status_code} "
+                f"{response.text[:300]}",
+                flush=True,
+            )
+            return "failed"
+        return "ok"
     except requests.RequestException as exc:
-        fail_with_telegram(f"Gagal menghubungi Telegram untuk getFile: {exc}")
-        return
-
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = {}
-
-    if response.status_code != 200 or not payload.get("ok"):
-        description = str(payload.get("description") or response.text[:200]).strip()
-        fail_with_telegram(
-            "Telegram menolak permintaan getFile untuk video utama "
-            f"(HTTP {response.status_code}: {description}). "
-            "Kirim ulang videonya ke bot."
-        )
-        return
-
-    result = payload.get("result") or {}
-    file_path = result.get("file_path")
-    file_size = result.get("file_size")
-    if not file_path:
-        fail_with_telegram(
-            "Respons getFile Telegram tidak berisi file_path. Kirim ulang videonya ke bot."
-        )
-        return
-
-    if isinstance(file_size, int) and file_size > MAX_TELEGRAM_FILE_BYTES:
-        size_mb = file_size / (1024 * 1024)
-        fail_with_telegram(
-            f"Video utama terlalu besar ({size_mb:.1f} MB). Bot API hanya "
-            "dapat mengunduh file maks. 20 MB. Kompres atau potong videonya "
-            "lalu kirim ulang."
-        )
-        return
-
-    file_url = f"{TELEGRAM_API_BASE}/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-    print("[download] Mengunduh video utama dari Telegram ...", flush=True)
-    downloaded = 0
-    try:
-        with requests.get(file_url, stream=True, timeout=120) as download:
-            if download.status_code != 200:
-                fail_with_telegram(
-                    "Gagal mengunduh video utama dari Telegram "
-                    f"(HTTP {download.status_code}). Kirim ulang videonya ke bot."
-                )
-                return
-            content_length = download.headers.get("Content-Length")
-            if content_length and content_length.isdigit() and int(content_length) > MAX_TELEGRAM_FILE_BYTES:
-                size_mb = int(content_length) / (1024 * 1024)
-                fail_with_telegram(
-                    f"Video utama terlalu besar ({size_mb:.1f} MB). Bot API hanya "
-                    "dapat mengunduh file maks. 20 MB. Kompres atau potong "
-                    "videonya lalu kirim ulang."
-                )
-                return
-            with open(MAIN_VIDEO_PATH, "wb") as out_file:
-                for chunk in download.iter_content(chunk_size=1024 * 256):
-                    if not chunk:
-                        continue
-                    downloaded += len(chunk)
-                    if downloaded > MAX_TELEGRAM_FILE_BYTES:
-                        out_file.close()
-                        MAIN_VIDEO_PATH.unlink(missing_ok=True)
-                        fail_with_telegram(
-                            "Video utama melebihi batas unduhan Bot API 20 MB. "
-                            "Kompres atau potong videonya lalu kirim ulang."
-                        )
-                        return
-                    out_file.write(chunk)
-    except requests.RequestException as exc:
-        MAIN_VIDEO_PATH.unlink(missing_ok=True)
-        fail_with_telegram(f"Gagal mengunduh video utama dari Telegram: {exc}")
-        return
-
-    if downloaded == 0 or not MAIN_VIDEO_PATH.exists():
-        fail_with_telegram(
-            "Unduhan video utama dari Telegram kosong. Kirim ulang videonya ke bot."
-        )
-        return
-
-    print(
-        f"[download] Video utama tersimpan ({downloaded / (1024 * 1024):.2f} MB).",
-        flush=True,
-    )
+        print(f"[mark-used] Error: {exc}", flush=True)
+        return "failed"
 
 
 def find_videos(folder):
@@ -654,7 +644,12 @@ def process_one_video(
 
 
 def render_with_size_guard(
-    main_path, outro_path, output_path, hook_text="", status_id=None
+    main_path,
+    outro_path,
+    output_path,
+    hook_text="",
+    status_id=None,
+    progress_label="1/1",
 ):
     """
     Render dengan kualitas tertinggi (CRF 18), turun tangga kualitas
@@ -668,8 +663,9 @@ def render_with_size_guard(
         if attempt > 1:
             edit_status(
                 status_id,
-                "🎬 Merender video 1/1 (menggabungkan outro 3 detik, "
-                "menurunkan kualitas agar dapat dikirim ke Telegram)...",
+                f"🎬 Merender video {progress_label} (menggabungkan outro "
+                "3 detik, menurunkan kualitas agar dapat dikirim ke "
+                "Telegram)...",
             )
         info = process_one_video(
             main_path,
@@ -697,7 +693,7 @@ def render_with_size_guard(
     raise RuntimeError(
         f"Hasil render tetap {size_mb:.1f} MB setelah semua tangga kualitas, "
         "melebihi batas kirim Telegram 50 MB. Potong durasi video utama "
-        "lalu kirim ulang."
+        "di folder Video Utama lalu coba lagi."
     )
 
 
@@ -710,7 +706,8 @@ def validate_required_env():
     for name, value in [
         ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
         ("CHAT_ID", CHAT_ID),
-        ("FILE_ID", FILE_ID),
+        ("MAIN_URL", MAIN_URL),
+        ("OUTRO_URL", OUTRO_URL),
     ]:
         if not value:
             missing.append(name)
@@ -724,89 +721,169 @@ def validate_required_env():
 
 def main():
     validate_required_env()
+    count = parse_count()
+    used_files = parse_used_files()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     status_id = send_status(
-        "📥 Mengunduh video utama dari Telegram & aset outro dari Google Drive..."
+        "📥 Mengunduh bahan video utama & aset outro dari Google Drive..."
     )
 
-    # Video utama: langsung dari Telegram Bot API (maks. 20 MB).
-    download_main_video_from_telegram()
+    if "drive.google.com" not in MAIN_URL:
+        fail_with_telegram(
+            "Link folder Video Utama tersimpan bukan link Google Drive. "
+            f"{SEND_MAIN_LINK_HINT}"
+        )
+    if "drive.google.com" not in OUTRO_URL:
+        fail_with_telegram(
+            "Link folder Video Akhir (Outro) tersimpan bukan link Google "
+            f"Drive. {SEND_OUTRO_LINK_HINT}"
+        )
 
-    # Klip outro: dari folder aset topik (Worker KV) atau fallback secret.
-    if not OUTRO_DRIVE_URL:
+    download_drive_folder(
+        MAIN_URL, MAIN_DIR, "Video Utama (MAIN_URL)", hint=SEND_MAIN_LINK_HINT
+    )
+    download_drive_folder(
+        OUTRO_URL, OUTRO_DIR, "Video Akhir/Outro (OUTRO_URL)",
+        hint=SEND_OUTRO_LINK_HINT,
+    )
+
+    main_videos = find_videos(MAIN_DIR)
+    if not main_videos:
         fail_with_telegram(
-            "Folder outro untuk topik ini belum diatur. "
-            f"{SEND_OUTRO_LINK_HINT}"
+            "Folder Video Utama tidak berisi video: tidak ditemukan file "
+            "video (.mp4/.mov/.mkv/.avi/.webm) setelah unduhan. "
+            f"{SEND_MAIN_LINK_HINT}"
         )
-    if "drive.google.com" not in OUTRO_DRIVE_URL:
-        fail_with_telegram(
-            "Link folder outro tersimpan bukan link Google Drive. "
-            f"{SEND_OUTRO_LINK_HINT}"
-        )
-    download_drive_folder(OUTRO_DRIVE_URL, OUTRO_DIR, "outro (OUTRO_DRIVE_URL)")
     outro_videos = find_videos(OUTRO_DIR)
     if not outro_videos:
         fail_with_telegram(
-            "Folder outro tidak berisi video: tidak ditemukan file video "
-            "(.mp4/.mov/.mkv/.avi/.webm) setelah unduhan. "
-            f"{SEND_OUTRO_LINK_HINT}"
+            "Folder Video Akhir (Outro) tidak berisi video: tidak "
+            "ditemukan file video (.mp4/.mov/.mkv/.avi/.webm) setelah "
+            f"unduhan. {SEND_OUTRO_LINK_HINT}"
         )
+
+    unused_videos = [
+        path
+        for path in main_videos
+        if file_id_for(path, MAIN_DIR) not in used_files
+    ]
+    selected_videos = unused_videos[:count]
+    total = len(selected_videos)
 
     edit_status(
         status_id,
-        f"🔍 Ditemukan {len(outro_videos)} stok klip outro siap pakai. "
-        "Memulai proses 1 video...",
+        f"🔍 Ditemukan {len(unused_videos)} stok video utama belum "
+        f"terpakai. Memulai proses {total} video...",
     )
 
-    outro_path = random.choice(outro_videos)
-    output_path = OUTPUT_DIR / f"{MAIN_VIDEO_PATH.stem}_stitched.mp4"
-    print(
-        f"[render] {MAIN_VIDEO_PATH.name} + outro {outro_path.name} "
-        f"-> {output_path.name} "
-        f"({'dengan' if HOOK_TEXT else 'tanpa'} teks hook)",
-        flush=True,
-    )
-
-    try:
-        edit_status(
-            status_id,
-            "🎬 Merender video 1/1 (menggabungkan outro 3 detik)...",
-        )
-        info = render_with_size_guard(
-            MAIN_VIDEO_PATH,
-            outro_path,
-            output_path,
-            hook_text=HOOK_TEXT,
-            status_id=status_id,
-        )
-        dur_main = info["main_duration"]
-        dur_out = probe_duration(output_path)
-        print(
-            f"[render] Selesai: outro mulai {info['start_time']:.2f}s "
-            f"dari durasi {info['outro_duration']:.2f}s; "
-            f"durasi {dur_main:.1f}s -> {dur_out:.1f}s.",
-            flush=True,
-        )
-        send_uploading_action()
-        edit_status(status_id, "📤 Mengunggah video 1/1 ke Telegram...")
-        send_telegram_video(
-            output_path,
-            caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
-            duration=dur_out,
-        )
+    if total == 0:
         final_text = (
-            "✅ Selesai! 1 video berhasil dibuat.\n"
-            f"📦 Sisa stok klip outro di folder topik ini: "
-            f"{len(outro_videos)} video (dapat dipakai ulang)."
+            "⚠️ Stok video utama habis: 0 video belum terpakai dari "
+            f"{len(main_videos)} file di folder Video Utama. Tambahkan "
+            "video baru ke folder tersebut atau ketik /resetstok di "
+            "topik ini untuk mengulang stok."
         )
         if not edit_status(status_id, final_text):
             send_telegram_message(final_text)
-    except SystemExit:
-        raise
-    except Exception as exc:
-        fail_with_telegram(f"Gagal memproses video utama: {exc}")
+        return
+
+    if len(unused_videos) < count:
+        send_telegram_message(
+            f"⚠️ Stok video utama tersisa {len(unused_videos)}, kurang "
+            f"dari {count} yang diminta. Memproses {total} video saja."
+        )
+
+    newly_used = []
+    failures = []
+    sync_results = []
+
+    for idx, main_path in enumerate(selected_videos, start=1):
+        progress_label = f"{idx}/{total}"
+        outro_path = random.choice(outro_videos)
+        output_path = OUTPUT_DIR / f"{main_path.stem}_stitched_{idx}.mp4"
+        print(
+            f"[render] {progress_label} {main_path.name} + outro "
+            f"{outro_path.name} -> {output_path.name} "
+            f"({'dengan' if HOOK_TEXT else 'tanpa'} teks hook)",
+            flush=True,
+        )
+        try:
+            edit_status(
+                status_id,
+                f"🎬 Merender video {progress_label} (menggabungkan "
+                "outro 3 detik)...",
+            )
+            info = render_with_size_guard(
+                main_path,
+                outro_path,
+                output_path,
+                hook_text=HOOK_TEXT,
+                status_id=status_id,
+                progress_label=progress_label,
+            )
+            dur_main = info["main_duration"]
+            dur_out = probe_duration(output_path)
+            print(
+                f"[render] Selesai {progress_label}: outro mulai "
+                f"{info['start_time']:.2f}s dari durasi "
+                f"{info['outro_duration']:.2f}s; durasi {dur_main:.1f}s "
+                f"-> {dur_out:.1f}s.",
+                flush=True,
+            )
+            send_uploading_action()
+            edit_status(
+                status_id, f"📤 Mengunggah video {progress_label} ke Telegram..."
+            )
+            send_telegram_video(
+                output_path,
+                caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
+                duration=dur_out,
+            )
+            used_id = file_id_for(main_path, MAIN_DIR)
+            newly_used.append(used_id)
+            sync_results.append(report_used_files([used_id]))
+        except SystemExit:
+            raise
+        except Exception as exc:
+            failures.append((main_path.name, str(exc)))
+            print(
+                f"[render] Gagal {progress_label} {main_path.name}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if not newly_used:
+        fail_with_telegram(
+            "Semua render batch gagal: "
+            + "; ".join(f"{name}: {err}" for name, err in failures)
+        )
+
+    sisa_stok = len(unused_videos) - len(newly_used)
+    final_lines = [
+        f"✅ Selesai! {len(newly_used)} video berhasil dibuat.",
+        f"📦 Sisa stok video utama belum terpakai: {sisa_stok} video.",
+    ]
+    if failures:
+        final_lines.append(
+            f"⚠️ {len(failures)} video gagal: "
+            + ", ".join(name for name, _ in failures)
+        )
+    if "failed" in sync_results:
+        final_lines.append(
+            "⚠️ Sinkronisasi used_files ke Worker gagal; file yang baru "
+            "terpakai mungkin terpakai ulang di batch berikutnya."
+        )
+    elif sync_results and all(result == "skipped" for result in sync_results):
+        final_lines.append(
+            "ℹ️ Sinkronisasi used_files belum dikonfigurasi "
+            "(WORKER_URL/MARK_USED_SECRET), jadi stok terpakai di KV "
+            "belum ter-update."
+        )
+    final_text = "\n".join(final_lines)
+    if not edit_status(status_id, final_text):
+        send_telegram_message(final_text)
 
 
 if __name__ == "__main__":

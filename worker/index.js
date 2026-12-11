@@ -18,6 +18,8 @@
 //                       outro_url, used_files, awaiting_field, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
+//   MARK_USED_SECRET    secret endpoint POST /mark-used (sinkronisasi
+//                       used_files dari GitHub Actions)
 
 const DRIVE_LINK_REGEX = /(?:https?:\/\/)?drive\.google\.com\/[^\s]+/;
 
@@ -606,12 +608,11 @@ async function handleTelegramUpdate(request, env) {
             thread_id: msg.message_thread_id
               ? String(msg.message_thread_id)
               : "",
+            topic_key: key,
             count: String(count),
-            file_id: "",
-            hook_text: "",
+            used_files: countState.used_files,
             main_url: countState.main_url || "",
             outro_url: countState.outro_url || "",
-            outro_drive_url: countState.outro_url || "",
           });
           if (!result.ok) {
             console.error(
@@ -858,6 +859,53 @@ async function handleScheduledReminders(env) {
   } while (cursor);
 }
 
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+async function handleMarkUsed(request, env) {
+  if (!env.OUTRO_STORE) {
+    return jsonResponse({ ok: false, error: "OUTRO_STORE belum terpasang" }, 503);
+  }
+  if (!env.MARK_USED_SECRET) {
+    return jsonResponse(
+      { ok: false, error: "MARK_USED_SECRET belum dipasang di Worker" },
+      503
+    );
+  }
+  if (request.headers.get("X-Mark-Used-Secret") !== env.MARK_USED_SECRET) {
+    return jsonResponse({ ok: false, error: "secret tidak valid" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "body bukan JSON valid" }, 400);
+  }
+  const topicKeyValue = body && body.topic_key;
+  const newlyUsed = body && body.used_files;
+  if (
+    typeof topicKeyValue !== "string" ||
+    !topicKeyValue.startsWith("topic:") ||
+    !Array.isArray(newlyUsed) ||
+    newlyUsed.some((item) => typeof item !== "string")
+  ) {
+    return jsonResponse(
+      { ok: false, error: "topic_key/used_files tidak valid" },
+      400
+    );
+  }
+  const state = parseTopicState(await env.OUTRO_STORE.get(topicKeyValue));
+  for (const fileId of newlyUsed) {
+    if (!state.used_files.includes(fileId)) state.used_files.push(fileId);
+  }
+  await writeTopicState(env, topicKeyValue, state);
+  return jsonResponse({ ok: true, used_files: state.used_files });
+}
+
 export default {
   async scheduled(event, env, ctx) {
     try {
@@ -870,6 +918,14 @@ export default {
   async fetch(request, env) {
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
+    }
+    if (new URL(request.url).pathname === "/mark-used") {
+      try {
+        return await handleMarkUsed(request, env);
+      } catch (err) {
+        console.error("Mark-used error:", err);
+        return jsonResponse({ ok: false, error: "error internal" }, 500);
+      }
     }
     try {
       return await handleTelegramUpdate(request, env);
