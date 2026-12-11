@@ -58,14 +58,29 @@ jobs:
       # Jaring pengaman: skrip Python sudah mengirim detail errornya
       # sendiri ke Telegram, tetapi kegagalan di luar skrip (instalasi,
       # timeout 20 menit, pembatalan) hanya tertangkap langkah ini.
+      # Langkah ini juga membuka kunci render topik (batch_done) agar
+      # kegagalan di luar Python tidak mengunci topik sampai kunci
+      # 25 menit di Worker kedaluwarsa sendiri.
       - name: Notifikasi Telegram jika gagal
         if: failure() || cancelled()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
+          TOPIC_KEY: ${{ github.event.client_payload.topic_key }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          MARK_USED_SECRET: ${{ secrets.MARK_USED_SECRET }}
           JOB_STATUS: ${{ job.status }}
         run: |
+          if [ -n "$WORKER_URL" ] && [ -n "$TOPIC_KEY" ]; then
+            echo "::add-mask::$TOPIC_KEY"
+            PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"topic_key": os.environ["TOPIC_KEY"], "batch_done": True}))')
+            curl -s -X POST "${WORKER_URL%/}/mark-used" \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${MARK_USED_SECRET}" \
+              --data "$PAYLOAD" || true
+            echo "Kunci render topik dibuka (batch_done)."
+          fi
           if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
             echo "Token/chat kosong, notifikasi kegagalan dilewati."
             exit 0
