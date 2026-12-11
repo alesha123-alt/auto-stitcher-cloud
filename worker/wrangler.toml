@@ -22,3 +22,8 @@ BOT_USERNAME = ""
 [[kv_namespaces]]
 binding = "OUTRO_STORE"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Pengingat produksi harian (cron UTC; WIB = UTC+7):
+# 0 22 UTC = 05.00 WIB, 0 5 UTC = 12.00 WIB, 0 12 UTC = 19.00 WIB.
+[triggers]
+crons = ["0 22 * * *", "0 5 * * *", "0 12 * * *"]

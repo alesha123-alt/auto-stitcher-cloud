@@ -110,6 +110,9 @@ function defaultTopicState() {
     used_files: [],
     awaiting_field: null,
     awaiting_count: false,
+    reminder: true,
+    last_generated_date: null,
+    today_count: 0,
   };
 }
 
@@ -127,6 +130,13 @@ function parseTopicState(raw) {
           state.awaiting_field = parsed.awaiting_field;
         }
         state.awaiting_count = parsed.awaiting_count === true;
+        state.reminder = parsed.reminder !== false;
+        if (typeof parsed.last_generated_date === "string") {
+          state.last_generated_date = parsed.last_generated_date;
+        }
+        if (Number.isInteger(parsed.today_count) && parsed.today_count >= 0) {
+          state.today_count = parsed.today_count;
+        }
         return state;
       }
     } catch (err) {
@@ -165,6 +175,83 @@ async function readTopicState(env, chatId, threadId) {
   }
 }
 
+function getTodayWIB() {
+  return new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function getHourWIB() {
+  return new Date(Date.now() + 7 * 3600 * 1000).getUTCHours();
+}
+
+const COUNT_PROMPT =
+  "🎬 Mau dibuatkan berapa video untuk topik ini?\n" +
+  "Balas pesan ini dengan angka (misal: 6). Proses tidak akan berjalan " +
+  "sebelum Anda memasukkan jumlah video.";
+
+const COUNT_WARNING =
+  "⚠️ Jumlah video belum valid. Balas dengan angka antara 1 sampai 30 " +
+  "(contoh: 6), atau ketik /batal untuk membatalkan.";
+
+function parseVideoCount(text) {
+  const match = (text || "").trim().match(/^(\d{1,3})(?:\s*video)?$/i);
+  if (!match) return null;
+  const count = Number.parseInt(match[1], 10);
+  return count >= 1 && count <= 30 ? count : null;
+}
+
+function parseBuatkanVideo(text) {
+  const trimmed = (text || "").trim();
+  const match =
+    trimmed.match(/^buatkan\s+video(?:\s+(\d{1,3}))?\s*$/i) ||
+    trimmed.match(/^buatkan\s+(\d{1,3})\s+video\s*$/i);
+  if (!match) return { matched: false, count: null, invalid: false };
+  if (!match[1]) return { matched: true, count: null, invalid: false };
+  const count = Number.parseInt(match[1], 10);
+  return count >= 1 && count <= 30
+    ? { matched: true, count, invalid: false }
+    : { matched: true, count: null, invalid: true };
+}
+
+function recordProduction(state, count) {
+  const today = getTodayWIB();
+  if (state.last_generated_date === today) {
+    state.today_count += count;
+  } else {
+    state.last_generated_date = today;
+    state.today_count = count;
+  }
+}
+
+async function dispatchRenderBatch(env, clientPayload) {
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GITHUB_PAT}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Telegram-Auto-Stitcher-Worker",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          event_type: "render_batch",
+          client_payload: clientPayload,
+        }),
+      }
+    );
+    const ok = response.status >= 200 && response.status < 300;
+    return {
+      ok,
+      status: response.status,
+      detail: ok ? "" : await response.text().catch(() => ""),
+    };
+  } catch (err) {
+    console.error("GitHub dispatch error:", err);
+    return { ok: false, status: 0, detail: String(err) };
+  }
+}
+
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
@@ -179,7 +266,9 @@ const USAGE_TEXT = [
   "    Ketik /cekfolder untuk melihat folder tersimpan dan /stok untuk",
   "    ringkasan status stok topik ini.",
   "",
-  "2️⃣ Kirim file video utama ke topik ini untuk memproses render.",
+  "2️⃣ Ketik 'buatkan video' lalu balas dengan jumlah video (1-30)",
+  "    untuk render batch dari folder topik ini, atau kirim file video",
+  "    utama langsung ke topik ini untuk render satu video.",
   "    Tulis caption pada video bila ingin memakai teks hook;",
   "    tanpa caption, video diproses bersih tanpa teks. Selama render,",
   "    pesan status progres akan diperbarui langsung di topik ini.",
@@ -196,6 +285,8 @@ const USAGE_TEXT = [
   "/cekfolder — lihat folder Video Utama & Outro tersimpan",
   "/stok — ringkasan status stok topik ini",
   "/resetstok — reset stok terpakai topik ini",
+  "/reminder — nyala/matikan pengingat produksi 05.00, 12.00, 19.00 WIB",
+  "/batal — batalkan proses yang sedang menunggu input",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
 
@@ -230,6 +321,16 @@ async function handleTelegramUpdate(request, env) {
 
       if (command) {
         const name = command.name;
+
+        // Perintah apa pun membatalkan penantian jumlah video terlebih
+        // dahulu, lalu perintah itu sendiri dijalankan.
+        if (name !== "batal" && env.OUTRO_STORE) {
+          const pendingState = await readTopicState(env, chatId, threadId);
+          if (pendingState.awaiting_count) {
+            pendingState.awaiting_count = false;
+            await writeTopicState(env, key, pendingState);
+          }
+        }
 
         if (name === "start" || name === "help") {
           await sendTelegramMessage(env, chatId, USAGE_TEXT, threadId);
@@ -401,6 +502,58 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
+        if (name === "batal") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "ℹ️ Tidak ada proses yang sedang menunggu. Ketik buatkan video untuk mulai.",
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          const state = await readTopicState(env, chatId, threadId);
+          const wasAwaiting = state.awaiting_count || state.awaiting_field;
+          state.awaiting_count = false;
+          state.awaiting_field = null;
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            wasAwaiting
+              ? "❌ Dibatalkan. Proses yang menunggu input dihentikan.\nKetik buatkan video untuk mulai lagi."
+              : "ℹ️ Tidak ada proses yang sedang menunggu. Ketik buatkan video untuk mulai.",
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (name === "reminder") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const state = await readTopicState(env, chatId, threadId);
+          const arg = text.toLowerCase();
+          if (/\b(off|mati|nonaktif)\b/.test(arg)) {
+            state.reminder = false;
+          } else if (/\b(on|nyala|aktif|hidup)\b/.test(arg)) {
+            state.reminder = true;
+          } else {
+            state.reminder = !state.reminder;
+          }
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            state.reminder
+              ? "🔔 Pengingat harian topik ini AKTIF (05.00, 12.00, dan 19.00 WIB) bila hari ini belum ada produksi.\nKetik /reminder off untuk mematikannya."
+              : "🔕 Pengingat harian topik ini NONAKTIF.\nKetik /reminder on untuk mengaktifkannya lagi.",
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
         // Perintah lain yang tidak dikenal diabaikan.
         return new Response("OK", { status: 200 });
       }
@@ -410,6 +563,129 @@ async function handleTelegramUpdate(request, env) {
       // Pesan bukan video yang mengandung link Drive -> simpan folder
       // topik ini mengikuti state awaiting / aturan 2 link / cara lama.
       if (!video) {
+        const buatkan = parseBuatkanVideo(text);
+        const countState = env.OUTRO_STORE
+          ? await readTopicState(env, chatId, threadId)
+          : null;
+
+        const dispatchBatch = async (count) => {
+          if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_PAT) {
+            countState.awaiting_count = true;
+            await writeTopicState(env, key, countState);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "❌ Auto-Stitcher: konfigurasi Worker belum lengkap " +
+                "(GITHUB_OWNER/GITHUB_REPO/GITHUB_PAT). Hubungi admin bot, " +
+                "lalu balas lagi dengan jumlah video.",
+              threadId
+            );
+            return;
+          }
+          const previous = {
+            last_generated_date: countState.last_generated_date,
+            today_count: countState.today_count,
+          };
+          recordProduction(countState, count);
+          countState.awaiting_count = false;
+          countState.awaiting_field = null;
+          await writeTopicState(env, key, countState);
+          const result = await dispatchRenderBatch(env, {
+            chat_id: String(msg.chat.id),
+            thread_id: msg.message_thread_id
+              ? String(msg.message_thread_id)
+              : "",
+            count: String(count),
+            file_id: "",
+            hook_text: "",
+            main_url: countState.main_url || "",
+            outro_url: countState.outro_url || "",
+            outro_drive_url: countState.outro_url || "",
+          });
+          if (!result.ok) {
+            console.error(
+              `GitHub dispatch gagal: HTTP ${result.status} ${result.detail}`
+            );
+            countState.last_generated_date = previous.last_generated_date;
+            countState.today_count = previous.today_count;
+            await writeTopicState(env, key, countState);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
+                `(HTTP ${result.status}). Produksi belum tercatat; ` +
+                `ketik buatkan video untuk mencoba lagi.`,
+              threadId
+            );
+            return;
+          }
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              `⏳ Permintaan diterima! Sedang menyiapkan server untuk membuat ${count} video...`,
+              `📦 Produksi hari ini: ${countState.today_count} video.`,
+              "📡 Pantau pesan status progres berikutnya di topik ini.",
+            ].join("\n"),
+            threadId
+          );
+        };
+
+        if (buatkan.matched) {
+          if (!countState) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const missing = [];
+          if (!countState.main_url) {
+            missing.push("📂 Folder Video Utama belum diatur — ketik /utama untuk mengaturnya.");
+          }
+          if (!countState.outro_url) {
+            missing.push("🎬 Folder Video Akhir (Outro) belum diatur — ketik /outro untuk mengaturnya.");
+          }
+          if (missing.length > 0) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                "⚠️ Belum bisa membuat video, folder berikut masih kosong:",
+                ...missing,
+                "Setelah folder lengkap, ketik buatkan video lagi.",
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          if (buatkan.count) {
+            await dispatchBatch(buatkan.count);
+            return new Response("OK", { status: 200 });
+          }
+          countState.awaiting_count = true;
+          countState.awaiting_field = null;
+          await writeTopicState(env, key, countState);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            buatkan.invalid ? COUNT_WARNING : COUNT_PROMPT,
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (countState && countState.awaiting_count) {
+          const count = parseVideoCount(text);
+          if (count) {
+            await dispatchBatch(count);
+            return new Response("OK", { status: 200 });
+          }
+          if (extractDriveLinks(text).length === 0) {
+            await sendTelegramMessage(env, chatId, COUNT_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          // Pesan berisi URL: lanjut ke penyimpanan folder di bawah,
+          // awaiting_count tetap menunggu jumlah video.
+        }
+
         const urls = extractDriveLinks(msg.text || msg.caption || "");
         if (urls.length === 0) {
           // Pesan teks biasa tanpa link Drive diabaikan diam-diam agar
@@ -434,7 +710,6 @@ async function handleTelegramUpdate(request, env) {
           state.outro_url = urls[1];
           state.used_files = [];
           state.awaiting_field = null;
-          state.awaiting_count = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -455,7 +730,6 @@ async function handleTelegramUpdate(request, env) {
           state.main_url = urls[0];
           state.used_files = [];
           state.awaiting_field = null;
-          state.awaiting_count = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -474,7 +748,6 @@ async function handleTelegramUpdate(request, env) {
         if (state.awaiting_field === "outro_url") {
           state.outro_url = urls[0];
           state.awaiting_field = null;
-          state.awaiting_count = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -492,7 +765,6 @@ async function handleTelegramUpdate(request, env) {
         // Cara lama: 1 link tanpa perintah -> folder outro topik ini.
         state.outro_url = urls[0];
         state.awaiting_field = null;
-        state.awaiting_count = false;
         await writeTopicState(env, key, state);
         await sendTelegramMessage(
           env,
@@ -545,46 +817,35 @@ async function handleTelegramUpdate(request, env) {
       const topicState = await readTopicState(env, chatId, threadId);
       const savedOutroUrl = topicState.outro_url;
 
-      const dispatchResponse = await fetch(
-        `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${env.GITHUB_PAT}`,
-            Accept: "application/vnd.github+json",
-            "User-Agent": "Telegram-Auto-Stitcher-Worker",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            event_type: "render_batch",
-            client_payload: {
-              chat_id: String(msg.chat.id),
-              thread_id: msg.message_thread_id
-                ? String(msg.message_thread_id)
-                : "",
-              file_id: fileId,
-              hook_text: hookText,
-              outro_drive_url: savedOutroUrl || "",
-              main_url: topicState.main_url || "",
-            },
-          }),
-        }
-      );
+      const dispatchResult = await dispatchRenderBatch(env, {
+        chat_id: String(msg.chat.id),
+        thread_id: msg.message_thread_id
+          ? String(msg.message_thread_id)
+          : "",
+        file_id: fileId,
+        hook_text: hookText,
+        outro_drive_url: savedOutroUrl || "",
+        main_url: topicState.main_url || "",
+      });
 
-      if (dispatchResponse.status < 200 || dispatchResponse.status >= 300) {
-        const detail = await dispatchResponse.text().catch(() => "");
+      if (!dispatchResult.ok) {
         console.error(
-          `GitHub dispatch gagal: HTTP ${dispatchResponse.status} ${detail}`
+          `GitHub dispatch gagal: HTTP ${dispatchResult.status} ${dispatchResult.detail}`
         );
         await sendTelegramMessage(
           env,
           chatId,
           `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
-            `(HTTP ${dispatchResponse.status}). Coba lagi nanti atau ` +
+            `(HTTP ${dispatchResult.status}). Coba lagi nanti atau ` +
             `periksa konfigurasi bot.`,
           threadId
         );
         return new Response("OK", { status: 200 });
+      }
+
+      if (env.OUTRO_STORE) {
+        recordProduction(topicState, 1);
+        await writeTopicState(env, key, topicState);
       }
 
       const hookNote = hookText
@@ -622,7 +883,63 @@ async function handleTelegramUpdate(request, env) {
     }
 }
 
+function reminderMessageForHour(hourWIB) {
+  if (hourWIB < 10) {
+    return (
+      "⏰ Selamat pagi (05.00 WIB)! Kamu wajib minimal generate 6 video " +
+      "hari ini agar bisa produktif.\n\nKetik *buatkan video* di topik ini untuk mulai."
+    );
+  }
+  if (hourWIB < 16) {
+    return (
+      "☀️ Pengingat Siang (12.00 WIB): Topik ini belum membuat video sama " +
+      "sekali hari ini. Yuk minimal generate 6 video agar tetap " +
+      "produktif!\n\nKetik *buatkan video* untuk mulai."
+    );
+  }
+  return (
+    "🌙 Pengingat Malam (19.00 WIB): Hari ini topik ini masih 0 produksi. " +
+    "Sempatkan generate minimal 6 video sebelum hari berganti!\n\n" +
+    "Ketik *buatkan video* sekarang."
+  );
+}
+
+async function handleScheduledReminders(env) {
+  if (!env.OUTRO_STORE) return;
+  const today = getTodayWIB();
+  const message = reminderMessageForHour(getHourWIB());
+  let cursor;
+  do {
+    const page = await env.OUTRO_STORE.list({
+      prefix: "topic:",
+      ...(cursor ? { cursor } : {}),
+    });
+    for (const entry of page.keys || []) {
+      const parts = entry.name.split(":");
+      if (parts.length < 3) continue;
+      const chatId = Number.isFinite(Number(parts[1]))
+        ? Number(parts[1])
+        : parts[1];
+      const threadId = parts[2] === "general" ? null : parts[2];
+      const state = parseTopicState(await env.OUTRO_STORE.get(entry.name));
+      if (state.reminder === false) continue;
+      if (!state.main_url || !state.outro_url) continue;
+      if (state.last_generated_date === today) continue;
+      await sendTelegramMessage(env, chatId, message, threadId);
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+}
+
 export default {
+  async scheduled(event, env, ctx) {
+    try {
+      await handleScheduledReminders(env);
+    } catch (err) {
+      console.error("Scheduled reminder error:", err);
+    }
+  },
+
   async fetch(request, env) {
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });

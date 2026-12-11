@@ -103,8 +103,9 @@ Perintah bot (di grup boleh ditulis dengan akhiran `@username_bot`,
 mis. `/start@namabot`): `/start` panduan, `/utama` mengatur folder
 Video Utama, `/outro` mengatur folder Video Akhir (Outro),
 `/cekfolder` melihat folder tersimpan, `/stok` status stok topik,
-`/resetstok` mereset stok terpakai, `/id` menampilkan chat ID dan
-thread ID. `/utama` dan `/outro` mendukung alur tanya-jawab 2 langkah:
+`/resetstok` mereset stok terpakai, `/reminder` mengatur pengingat
+harian, `/batal` membatalkan penantian input, `/id` menampilkan chat
+ID dan thread ID. `/utama` dan `/outro` mendukung alur tanya-jawab 2 langkah:
 ketik perintahnya (mis. dari menu grup), bot meminta link, lalu kirim
 link folder Drive berikutnya untuk menyimpannya. Cara langsung juga
 tetap bisa: `/utama <link>`, `/outro <link>`, mengirim 2 link Drive
@@ -112,8 +113,28 @@ sekaligus dalam satu pesan (link ke-1 = Video Utama, link ke-2 =
 Outro), atau 1 link tanpa perintah (disimpan sebagai folder outro).
 State tiap topik disimpan sebagai JSON di KV dengan key
 `topic:<chat_id>:<thread_id|general>` berisi `main_url`, `outro_url`,
-`used_files`, `awaiting_field`, dan `awaiting_count`; menyimpan folder
-Video Utama baru mereset `used_files`. Bila binding KV `OUTRO_STORE`
+`used_files`, `awaiting_field`, `awaiting_count`, `reminder`,
+`last_generated_date`, dan `today_count`; menyimpan folder Video Utama
+baru mereset `used_files`.
+
+Untuk render batch dari folder, ketik `buatkan video` di topik: bot
+memeriksa folder Video Utama dan Outro sudah terisi, lalu meminta
+jumlah video (bilangan bulat 1–30) — render tidak pernah berjalan
+tanpa angka valid. Bentuk langsung `buatkan video 6` atau
+`buatkan 6 video` juga bisa. Balasan bukan angka saat bot menunggu
+jumlah akan ditolak dengan peringatan; perintah `/` apa pun
+membatalkan penantian jumlah lalu menjalankan perintah itu, dan
+`/batal` membatalkan penantian jumlah maupun link. Dispatch batch
+mengirim `count`, `main_url`, dan `outro_url` ke GitHub Actions serta
+mencatat `last_generated_date` (WIB) dan `today_count` topik.
+
+Pengingat produksi cerdas berjalan pukul 05.00, 12.00, dan 19.00 WIB
+(cron UTC `0 22`, `0 5`, `0 12` pada `[triggers]` di `wrangler.toml`,
+atau pasang manual di Cloudflare Settings → Trigger Events): topik
+yang foldernya lengkap, pengingatnya aktif, dan belum berproduksi hari
+ini (berdasarkan `last_generated_date` WIB) menerima pesan pengingat
+sesuai jamnya. Atur dengan `/reminder`, `/reminder on`, atau
+`/reminder off` per topik. Bila binding KV `OUTRO_STORE`
 belum terpasang, perintah tanpa KV (`/start`, `/id`) tetap dibalas
 normal, sedangkan perintah yang membutuhkan KV membalas peringatan
 jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram tidak
