@@ -71,6 +71,7 @@ Worker membutuhkan variabel/secrets berikut:
 | `GITHUB_OWNER` | var | `alesha123-alt` |
 | `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
 | `ALLOWED_CHAT_IDS` | var | (Opsional) Daftar chat ID grup yang diizinkan memakai bot, dipisah koma. Grup di luar daftar diabaikan diam-diam (kecuali `/id` untuk melihat ID grup baru); chat pribadi selalu diizinkan. Kosong = semua grup diizinkan. Diatur di `wrangler.toml` bagian `[vars]` atau dashboard Cloudflare Worker → Settings → Variables |
+| `OUTRO_MIN_SECONDS` / `OUTRO_MAX_SECONDS` | var | (Opsional) Rentang durasi outro bawaan global dalam detik (bawaan 3 dan 5). Tiap topik dapat menimpanya dari Telegram dengan `/outrodurasi MIN MAX` |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
 | `MARK_USED_SECRET` | secret | Secret endpoint `POST /mark-used`; samakan dengan secret GitHub `MARK_USED_SECRET` |
@@ -193,8 +194,17 @@ dikirim langsung ke chat tidak diproses sama sekali.
 - Outro dipilih acak per video utama dengan aturan anti-ulang: outro
   tidak sama dua kali berurutan (termasuk terhadap video terakhir
   batch sebelumnya), dan bila outro yang sama terpakai lagi, titik
-  potong 3 detiknya berbeda minimal 1 detik dari pemakaian
-  sebelumnya. Outro terakhir dicatat Worker lewat `/mark-used`.
+  potongnya berbeda minimal 1 detik dan durasinya berbeda minimal
+  0,5 detik dari pemakaian sebelumnya. Outro terakhir (id, titik
+  potong, durasi) dicatat Worker lewat `/mark-used`.
+- Durasi potongan outro acak dalam rentang yang dapat diatur:
+  bawaan global 3–5 detik (var `OUTRO_MIN_SECONDS`/`OUTRO_MAX_SECONDS`),
+  dan tiap topik dapat menimpanya kapan pun dari Telegram dengan
+  `/outrodurasi MIN MAX` (mis. `/outrodurasi 2,5 4`), melihat
+  rentang aktif dengan `/outrodurasi`, atau kembali ke bawaan dengan
+  `/outrodurasi reset`. Pengaturan tersimpan per topik dan berlaku
+  untuk semua render berikutnya; outro yang lebih pendek dari batas
+  bawah dipakai utuh.
 - Video dinormalisasi ke 1080×1920 (`scale` Lanczos + `crop`), 30 fps,
   `yuv420p`, **tanpa trek audio** (audio sumber dibuang).
 - Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 High

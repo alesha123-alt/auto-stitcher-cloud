@@ -38,6 +38,12 @@ BOT_USERNAME = ""
 # ID grup baru); chat pribadi selalu diizinkan. Kosongkan untuk
 # mengizinkan semua grup. ID grup didapat dari perintah /id di grup.
 ALLOWED_CHAT_IDS = "-1005707837092"
+# Rentang durasi outro bawaan global (detik). Tiap topik dapat
+# menimpanya kapan pun dari Telegram dengan /outrodurasi MIN MAX
+# (mis. /outrodurasi 2 4) atau kembali ke bawaan ini dengan
+# /outrodurasi reset.
+OUTRO_MIN_SECONDS = "3"
+OUTRO_MAX_SECONDS = "5"
 
 [[kv_namespaces]]
 binding = "OUTRO_STORE"

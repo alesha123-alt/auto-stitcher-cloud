@@ -25,6 +25,11 @@
 //                       outro_url, used_files, awaiting_utama, awaiting_outro, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
+//   OUTRO_MIN_SECONDS   (opsional) batas bawah durasi outro bawaan
+//                       global dalam detik (bawaan 3)
+//   OUTRO_MAX_SECONDS   (opsional) batas atas durasi outro bawaan
+//                       global dalam detik (bawaan 5). Rentang dapat
+//                       ditimpa per topik lewat perintah /outrodurasi.
 //   ALLOWED_CHAT_IDS    (opsional) daftar chat ID grup yang diizinkan,
 //                       dipisah koma, mis. "-1005707837092". Kosong =
 //                       semua grup diizinkan. Chat pribadi selalu
@@ -123,6 +128,34 @@ function isChatAllowed(env, chat) {
   return allowed.includes(String(chat.id));
 }
 
+// Rentang durasi outro efektif: pengaturan topik bila ada, selain
+// itu bawaan global dari var OUTRO_MIN_SECONDS/OUTRO_MAX_SECONDS
+// (bawaan pabrik 3-5 detik). Nilai tidak valid jatuh ke bawaan.
+function outroRange(env, state) {
+  const parseEnvSeconds = (value, fallback) => {
+    const num = Number(String(value || "").trim().replace(",", "."));
+    return Number.isFinite(num) && num > 0 ? num : fallback;
+  };
+  let min = parseEnvSeconds(env.OUTRO_MIN_SECONDS, 3);
+  let max = parseEnvSeconds(env.OUTRO_MAX_SECONDS, 5);
+  let source = "bawaan";
+  if (
+    state &&
+    typeof state.outro_min_seconds === "number" &&
+    typeof state.outro_max_seconds === "number"
+  ) {
+    min = state.outro_min_seconds;
+    max = state.outro_max_seconds;
+    source = "topik";
+  }
+  if (max < min) [min, max] = [max, min];
+  return { min, max, source };
+}
+
+function formatSeconds(value) {
+  return String(value).replace(".", ",");
+}
+
 function topicKey(chatId, threadId) {
   return `topic:${chatId}:${threadId || "general"}`;
 }
@@ -183,6 +216,10 @@ function defaultTopicState() {
     // Outro terakhir yang dipakai render (untuk anti-ulang outro).
     last_outro_id: null,
     last_outro_start: null,
+    last_outro_duration: null,
+    // Rentang durasi outro khusus topik (null = pakai bawaan global).
+    outro_min_seconds: null,
+    outro_max_seconds: null,
     // Batas waktu render berjalan (epoch ms); 0 = tidak ada render.
     rendering_until: 0,
   };
@@ -219,6 +256,27 @@ function parseTopicState(raw) {
           Number.isFinite(parsed.last_outro_start)
         ) {
           state.last_outro_start = parsed.last_outro_start;
+        }
+        if (
+          typeof parsed.last_outro_duration === "number" &&
+          Number.isFinite(parsed.last_outro_duration) &&
+          parsed.last_outro_duration > 0
+        ) {
+          state.last_outro_duration = parsed.last_outro_duration;
+        }
+        if (
+          typeof parsed.outro_min_seconds === "number" &&
+          Number.isFinite(parsed.outro_min_seconds) &&
+          parsed.outro_min_seconds > 0
+        ) {
+          state.outro_min_seconds = parsed.outro_min_seconds;
+        }
+        if (
+          typeof parsed.outro_max_seconds === "number" &&
+          Number.isFinite(parsed.outro_max_seconds) &&
+          parsed.outro_max_seconds > 0
+        ) {
+          state.outro_max_seconds = parsed.outro_max_seconds;
         }
         if (
           typeof parsed.rendering_until === "number" &&
@@ -388,7 +446,8 @@ const USAGE_TEXT = [
   "Catatan: file video yang dikirim langsung ke chat tidak diproses;",
   "klip outro sebaiknya berdurasi lebih dari 3 detik, dan folder Drive",
   "dibagikan dengan akses 'siapa saja yang memiliki link'.",
-  "Hasil render (video utama + outro 3 detik) dikirim balik ke topik ini.",
+  "Hasil render (video utama + outro acak 3-5 detik) dikirim balik ke topik ini.",
+  "Rentang durasi outro dapat diatur per topik dengan /outrodurasi.",
   "",
   "Perintah (boleh berakhiran @username_bot di grup):",
   "/start — panduan ini",
@@ -398,6 +457,7 @@ const USAGE_TEXT = [
   "/stok — ringkasan status stok topik ini",
   "/resetstok — reset stok terpakai topik ini",
   "/reminder — nyala/matikan pengingat produksi 05.00, 12.00, 19.00 WIB",
+  "/outrodurasi — atur rentang durasi outro topik ini, mis. /outrodurasi 3 5",
   "/batal — batalkan proses yang sedang menunggu input",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
@@ -565,6 +625,7 @@ async function handleTelegramUpdate(request, env) {
               `📦 Stok terpakai: ${state.used_files.length} file`,
               `🗓️ Produksi terakhir: ${state.last_generated_date || "(belum pernah)"}`,
               `⏰ Pengingat harian: ${state.reminder === false ? "OFF" : "ON"}`,
+              `🎞️ Durasi outro: acak ${formatSeconds(outroRange(env, state).min)}–${formatSeconds(outroRange(env, state).max)} detik (${outroRange(env, state).source === "topik" ? "pengaturan topik" : "bawaan"}; atur dengan /outrodurasi)`,
               ...(state.rendering_until > Date.now()
                 ? ["🎬 Render sedang berjalan untuk topik ini."]
                 : []),
@@ -686,6 +747,84 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
+        if (name === "outrodurasi") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const state = await readTopicState(env, chatId, threadId);
+          const argText = text
+            .trim()
+            .replace(/^\/outrodurasi(?:@[a-zA-Z0-9_]+)?\s*/i, "")
+            .trim();
+          const usageLines = [
+            "🎞️ Durasi outro topik ini",
+            "Atur rentang durasi potongan outro (detik), mis:",
+            "/outrodurasi 3 5 — acak antara 3 sampai 5 detik",
+            "/outrodurasi 2,5 4 — desimal boleh pakai koma",
+            "/outrodurasi reset — kembali ke bawaan global",
+            "Pengaturan tersimpan per topik dan berlaku untuk semua render berikutnya.",
+          ];
+          if (!argText) {
+            const range = outroRange(env, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                `🎞️ Durasi outro saat ini: acak ${formatSeconds(range.min)}–${formatSeconds(range.max)} detik (${range.source === "topik" ? "pengaturan topik ini" : "bawaan global"}).`,
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          if (/^reset$/i.test(argText)) {
+            state.outro_min_seconds = null;
+            state.outro_max_seconds = null;
+            await writeTopicState(env, key, state);
+            const range = outroRange(env, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              `↩️ Rentang durasi outro topik ini dikembalikan ke bawaan global: acak ${formatSeconds(range.min)}–${formatSeconds(range.max)} detik.`,
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          const parts = argText.split(/\s+/);
+          const nums = parts.map((p) => Number(p.replace(",", ".")));
+          if (
+            parts.length !== 2 ||
+            nums.some((n) => !Number.isFinite(n)) ||
+            nums[0] < 0.5 ||
+            nums[1] > 30 ||
+            nums[0] > nums[1]
+          ) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                "⚠️ Rentang durasi outro belum valid. Syarat: dua angka, minimal 0,5 detik, maksimal 30 detik, dan angka pertama tidak lebih besar dari angka kedua.",
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          state.outro_min_seconds = Math.round(nums[0] * 100) / 100;
+          state.outro_max_seconds = Math.round(nums[1] * 100) / 100;
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            `✅ Rentang durasi outro topik ini diatur: acak ${formatSeconds(state.outro_min_seconds)}–${formatSeconds(state.outro_max_seconds)} detik untuk render berikutnya.`,
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
         // Perintah lain yang tidak dikenal diabaikan.
         return new Response("OK", { status: 200 });
       }
@@ -763,6 +902,13 @@ async function handleTelegramUpdate(request, env) {
               countState.last_outro_start === undefined
                 ? ""
                 : String(countState.last_outro_start),
+            last_outro_duration:
+              countState.last_outro_duration === null ||
+              countState.last_outro_duration === undefined
+                ? ""
+                : String(countState.last_outro_duration),
+            outro_min_seconds: String(outroRange(env, countState).min),
+            outro_max_seconds: String(outroRange(env, countState).max),
           });
           if (!result.ok) {
             console.error(
@@ -1068,7 +1214,11 @@ async function handleMarkUsed(request, env) {
     (body.outro_id !== undefined && typeof body.outro_id !== "string") ||
     (body.outro_start !== undefined &&
       (typeof body.outro_start !== "number" ||
-        !Number.isFinite(body.outro_start)))
+        !Number.isFinite(body.outro_start))) ||
+    (body.outro_duration !== undefined &&
+      (typeof body.outro_duration !== "number" ||
+        !Number.isFinite(body.outro_duration) ||
+        body.outro_duration <= 0))
   ) {
     return jsonResponse(
       { ok: false, error: "topic_key/used_files tidak valid" },
@@ -1085,6 +1235,9 @@ async function handleMarkUsed(request, env) {
   }
   if (typeof body.outro_start === "number") {
     state.last_outro_start = body.outro_start;
+  }
+  if (typeof body.outro_duration === "number") {
+    state.last_outro_duration = body.outro_duration;
   }
   // Batch selesai: buka kunci render topik ini.
   if (batchDone) {

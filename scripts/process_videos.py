@@ -32,6 +32,9 @@ Environment variables:
                       yang sudah terpakai
   LAST_OUTRO_ID       (opsional) id relatif outro terakhir yang dipakai
   LAST_OUTRO_START    (opsional) titik potong (detik) outro terakhir
+  LAST_OUTRO_DURATION (opsional) durasi potongan (detik) outro terakhir
+  OUTRO_MIN_SECONDS   (opsional, default 3) batas bawah durasi outro
+  OUTRO_MAX_SECONDS   (opsional, default 5) batas atas durasi outro
   TOPIC_KEY           (opsional) key KV topik untuk sinkronisasi
                       used_files, mis. "topic:-100xxx:123"
   WORKER_URL          (opsional) URL Worker untuk POST /mark-used
@@ -63,6 +66,9 @@ COUNT_RAW = os.environ.get("COUNT", "1").strip()
 USED_FILES_RAW = os.environ.get("USED_FILES", "").strip()
 LAST_OUTRO_ID = os.environ.get("LAST_OUTRO_ID", "").strip()
 LAST_OUTRO_START_RAW = os.environ.get("LAST_OUTRO_START", "").strip()
+LAST_OUTRO_DURATION_RAW = os.environ.get("LAST_OUTRO_DURATION", "").strip()
+OUTRO_MIN_RAW = os.environ.get("OUTRO_MIN_SECONDS", "").strip()
+OUTRO_MAX_RAW = os.environ.get("OUTRO_MAX_SECONDS", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
 MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
@@ -86,10 +92,16 @@ QUALITY_LADDER = [
     {"crf": 32, "preset": "ultrafast"},
 ]
 
-OUTRO_CLIP_SECONDS = 3.0
+# Rentang durasi potongan outro (detik), dipilih acak per video.
+# Nilai efektif datang dari Worker (pengaturan topik /outrodurasi
+# atau bawaan global); env kosong/rusak jatuh ke 3-5 detik.
+OUTRO_MIN_SECONDS = 3.0
+OUTRO_MAX_SECONDS = 5.0
 # Bila outro yang sama terpakai lagi, titik potongnya wajib berbeda
-# minimal sekian detik dari pemakaian sebelumnya.
+# minimal sekian detik dan durasinya berbeda minimal sekian detik
+# dari pemakaian sebelumnya (disesuaikan bila rentang sempit).
 OUTRO_MIN_START_DIFF = 1.0
+OUTRO_MIN_DURATION_DIFF = 0.5
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 TARGET_FPS = 30
@@ -123,6 +135,33 @@ def parse_last_outro_start():
         return float(LAST_OUTRO_START_RAW)
     except (TypeError, ValueError):
         return None
+
+
+def parse_last_outro_duration():
+    """Baca LAST_OUTRO_DURATION sebagai float; kosong/rusak -> None."""
+    if not LAST_OUTRO_DURATION_RAW:
+        return None
+    try:
+        value = float(LAST_OUTRO_DURATION_RAW)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def parse_outro_range():
+    """Baca rentang durasi outro dari env; tidak valid -> (3.0, 5.0)."""
+    def _parse(raw, fallback):
+        try:
+            value = float(str(raw).replace(",", "."))
+        except (TypeError, ValueError):
+            return fallback
+        return value if value > 0 else fallback
+
+    low = _parse(OUTRO_MIN_RAW, OUTRO_MIN_SECONDS)
+    high = _parse(OUTRO_MAX_RAW, OUTRO_MAX_SECONDS)
+    if high < low:
+        low, high = high, low
+    return low, high
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +587,8 @@ def _mark_used_post(payload):
         return "failed"
 
 
-def report_used_files(newly_used, outro_id=None, outro_start=None):
+def report_used_files(newly_used, outro_id=None, outro_start=None,
+                      outro_duration=None):
     """
     Laporkan file baru terpakai + outro terpilih ke Worker.
 
@@ -561,6 +601,8 @@ def report_used_files(newly_used, outro_id=None, outro_start=None):
         payload["outro_id"] = outro_id
     if outro_start is not None:
         payload["outro_start"] = outro_start
+    if outro_duration is not None:
+        payload["outro_duration"] = outro_duration
     return _mark_used_post(payload)
 
 
@@ -623,27 +665,58 @@ def pick_outro(outros, prev_outro_id):
     return random.choice(pool)
 
 
-def pick_outro_start(outro_duration, same_as_prev, prev_start):
+def pick_outro_clip(outro_duration, same_as_prev, prev_start, prev_duration,
+                    range_low, range_high):
     """
-    Pilih titik potong acak untuk klip outro 3 detik.
+    Pilih (titik mulai, durasi) potongan outro secara acak.
 
-    Bila outro sama dengan pemakaian sebelumnya, titik potong wajib
-    berbeda minimal OUTRO_MIN_START_DIFF detik dari titik sebelumnya.
+    Durasi acak dalam [range_low, range_high] (dibatasi panjang outro
+    itu sendiri); titik mulai acak agar potongan tidak melewati akhir
+    outro. Bila outro sama dengan pemakaian sebelumnya, titik mulai
+    wajib berbeda minimal OUTRO_MIN_START_DIFF detik dan durasi
+    berbeda minimal OUTRO_MIN_DURATION_DIFF detik (target durasi
+    mengecil mengikuti lebar rentang bila rentang sempit).
     """
-    max_start = max(0.0, outro_duration - OUTRO_CLIP_SECONDS)
-    start = round(random.uniform(0.0, max_start), 2)
+    if outro_duration <= range_low:
+        # Outro lebih pendek dari batas bawah: pakai seluruh klip.
+        return 0.0, round(max(outro_duration, 0.1), 2)
+    high = min(range_high, outro_duration)
+    low = min(range_low, high)
+
+    def _random_clip():
+        dur = round(random.uniform(low, high), 2)
+        start = round(random.uniform(0.0, max(0.0, outro_duration - dur)), 2)
+        return start, dur
+
+    start, dur = _random_clip()
     if not same_as_prev or prev_start is None:
-        return start
-    for _ in range(20):
-        if abs(start - prev_start) >= OUTRO_MIN_START_DIFF:
-            return start
-        start = round(random.uniform(0.0, max_start), 2)
+        return start, dur
+    width = high - low
+    target_dur_diff = (
+        OUTRO_MIN_DURATION_DIFF if width >= 1.0 else max(0.05, width / 2)
+    )
+    for _ in range(30):
+        dur_ok = (
+            prev_duration is None
+            or abs(dur - prev_duration) >= target_dur_diff
+        )
+        if abs(start - prev_start) >= OUTRO_MIN_START_DIFF and dur_ok:
+            return start, dur
+        start, dur = _random_clip()
     # Rentang terlalu sempit untuk acak: geser paksa sejauh mungkin.
+    if prev_duration is not None:
+        if prev_duration + target_dur_diff <= high:
+            dur = round(prev_duration + target_dur_diff, 2)
+        elif prev_duration - target_dur_diff >= low:
+            dur = round(prev_duration - target_dur_diff, 2)
+    max_start = max(0.0, outro_duration - dur)
     if prev_start + OUTRO_MIN_START_DIFF <= max_start:
-        return round(prev_start + OUTRO_MIN_START_DIFF, 2)
-    if prev_start - OUTRO_MIN_START_DIFF >= 0:
-        return round(prev_start - OUTRO_MIN_START_DIFF, 2)
-    return start
+        start = round(prev_start + OUTRO_MIN_START_DIFF, 2)
+    elif prev_start - OUTRO_MIN_START_DIFF >= 0:
+        start = round(prev_start - OUTRO_MIN_START_DIFF, 2)
+    else:
+        start = round(min(max_start, prev_start), 2)
+    return start, dur
 
 
 # ---------------------------------------------------------------------------
@@ -661,11 +734,12 @@ def process_one_video(
     outro_path,
     output_path,
     start_time,
+    clip_seconds,
     crf=23,
     preset="ultrafast",
 ):
     """
-    Gabungkan satu video utama dengan potongan 3 detik outro.
+    Gabungkan satu video utama dengan potongan outro (clip_seconds).
 
     Output tanpa trek audio. Kualitas default H.264 preset ultrafast
     CRF 23; parameter crf/preset hanya diturunkan oleh tangga
@@ -692,7 +766,7 @@ def process_one_video(
         "-y",
         "-i", str(main_path),
         "-ss", f"{start_time:.2f}",
-        "-t", f"{OUTRO_CLIP_SECONDS:.1f}",
+        "-t", f"{clip_seconds:.2f}",
         "-i", str(outro_path),
         "-filter_complex", filter_complex,
         "-map", "[outv]",
@@ -719,12 +793,14 @@ def process_one_video(
     return {
         "main_duration": main_duration,
         "start_time": start_time,
+        "clip_seconds": clip_seconds,
         "crf": crf,
         "preset": preset,
     }
 
 
-def render_with_size_guard(main_path, outro_path, output_path, start_time):
+def render_with_size_guard(main_path, outro_path, output_path, start_time,
+                           clip_seconds):
     """
     Render dengan preset ultrafast CRF 23, turun tangga kualitas
     hanya bila hasil melebihi batas kirim Telegram 50 MB.
@@ -739,6 +815,7 @@ def render_with_size_guard(main_path, outro_path, output_path, start_time):
             outro_path,
             output_path,
             start_time,
+            clip_seconds,
             **quality,
         )
         size = Path(output_path).stat().st_size
@@ -875,32 +952,41 @@ def main():
     except RuntimeError as exc:
         fail_with_telegram(str(exc))
 
-    # Tentukan titik potong outro (perlu durasi outro terunduh).
+    # Tentukan potongan outro (titik mulai + durasi acak dalam
+    # rentang; perlu durasi outro terunduh).
+    range_low, range_high = parse_outro_range()
     outro_durations = {}
     prev_outro_id = LAST_OUTRO_ID or None
     prev_outro_start = parse_last_outro_start()
+    prev_outro_duration = parse_last_outro_duration()
     for idx, plan in enumerate(plans, start=1):
         outro = plan["outro"]
         if outro["rel_id"] not in outro_durations:
             outro_durations[outro["rel_id"]] = probe_duration(
                 outro["local_path"]
             )
-        start = pick_outro_start(
+        start, clip_seconds = pick_outro_clip(
             outro_durations[outro["rel_id"]],
             same_as_prev=(outro["rel_id"] == prev_outro_id),
             prev_start=prev_outro_start,
+            prev_duration=prev_outro_duration,
+            range_low=range_low,
+            range_high=range_high,
         )
         plan["outro_start"] = start
+        plan["outro_clip_seconds"] = clip_seconds
         plan["output_path"] = (
             OUTPUT_DIR / f"{Path(plan['main']['rel_id']).stem}_stitched_{idx}.mp4"
         )
         prev_outro_id = outro["rel_id"]
         prev_outro_start = start
+        prev_outro_duration = clip_seconds
 
     # Render paralel, kirim berurutan agar urutan video terjaga.
     edit_status(
         status_id,
-        f"🎬 Merender {total} video (menggabungkan outro 3 detik)...",
+        f"🎬 Merender {total} video (menggabungkan outro acak "
+        f"{range_low:g}–{range_high:g} detik)...",
     )
     render_results = {}
     with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
@@ -911,6 +997,7 @@ def main():
                 plan["outro"]["local_path"],
                 plan["output_path"],
                 plan["outro_start"],
+                plan["outro_clip_seconds"],
             ): idx
             for idx, plan in enumerate(plans)
         }
@@ -946,7 +1033,8 @@ def main():
             print(
                 f"[render] Selesai {progress_label}: outro "
                 f"{plan['outro']['rel_id']} mulai "
-                f"{info['start_time']:.2f}s; durasi {dur_main:.1f}s "
+                f"{info['start_time']:.2f}s durasi "
+                f"{info['clip_seconds']:.2f}s; durasi {dur_main:.1f}s "
                 f"-> {dur_out:.1f}s.",
                 flush=True,
             )
@@ -965,6 +1053,7 @@ def main():
                     [main_item["rel_id"]],
                     outro_id=plan["outro"]["rel_id"],
                     outro_start=plan["outro_start"],
+                    outro_duration=plan["outro_clip_seconds"],
                 )
             )
         except SystemExit:
