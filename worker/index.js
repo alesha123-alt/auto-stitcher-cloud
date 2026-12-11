@@ -10,7 +10,9 @@
 //   GITHUB_OWNER        pemilik repo, mis. "alesha123-alt"
 //   GITHUB_REPO         nama repo, mis. "auto-stitcher-cloud"
 //   GITHUB_PAT          Personal Access Token GitHub untuk repository_dispatch
-//   OUTRO_STORE         binding KV namespace untuk link folder per topik
+//   OUTRO_STORE         binding KV namespace state topik (JSON per key
+//                       topic:<chat_id>:<thread_id|general>: main_url,
+//                       outro_url, used_files, awaiting_field, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
 
@@ -37,16 +39,31 @@ async function sendTelegramMessage(env, chatId, text, threadId) {
 }
 
 function topicKey(chatId, threadId) {
+  return `topic:${chatId}:${threadId || "general"}`;
+}
+
+function legacyTopicKey(chatId, threadId) {
   return `${chatId}:${threadId || "general"}`;
 }
 
+function extractDriveLinks(text) {
+  const matches =
+    (text || "").match(
+      /https?:\/\/drive\.google\.com\/[^\s<>"']+|drive\.google\.com\/[^\s<>"']+/g
+    ) || [];
+  const links = [];
+  for (const raw of matches) {
+    // Buang tanda baca penutup yang mungkin menempel di akhir link,
+    // lalu pastikan skema https:// ada.
+    const cleaned = raw.replace(/[)\].,;]+$/, "");
+    const url = cleaned.startsWith("http") ? cleaned : `https://${cleaned}`;
+    if (!links.includes(url)) links.push(url);
+  }
+  return links;
+}
+
 function extractDriveLink(text) {
-  const match = (text || "").match(DRIVE_LINK_REGEX);
-  if (!match) return null;
-  // Buang tanda baca penutup yang mungkin menempel di akhir link,
-  // lalu pastikan skema https:// ada.
-  const cleaned = match[0].replace(/[)\].,;]+$/, "");
-  return cleaned.startsWith("http") ? cleaned : `https://${cleaned}`;
+  return extractDriveLinks(text)[0] || null;
 }
 
 function extractVideo(msg) {
@@ -86,25 +103,81 @@ function parseCommand(text, env) {
   return { name: match[1].toLowerCase() };
 }
 
-async function kvGetOutro(env, key) {
-  if (!env.OUTRO_STORE) return null;
+function defaultTopicState() {
+  return {
+    main_url: null,
+    outro_url: null,
+    used_files: [],
+    awaiting_field: null,
+    awaiting_count: false,
+  };
+}
+
+function parseTopicState(raw) {
+  const state = defaultTopicState();
+  if (!raw) return state;
+  if (typeof raw === "string" && raw.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        if (typeof parsed.main_url === "string") state.main_url = parsed.main_url;
+        if (typeof parsed.outro_url === "string") state.outro_url = parsed.outro_url;
+        if (Array.isArray(parsed.used_files)) state.used_files = parsed.used_files;
+        if (parsed.awaiting_field === "main_url" || parsed.awaiting_field === "outro_url") {
+          state.awaiting_field = parsed.awaiting_field;
+        }
+        state.awaiting_count = parsed.awaiting_count === true;
+        return state;
+      }
+    } catch (err) {
+      console.error("Gagal parse state topik:", err);
+    }
+  }
+  // Format lama: nilai KV berupa string URL outro polos.
+  if (typeof raw === "string" && raw.includes("drive.google.com")) {
+    state.outro_url = raw;
+  }
+  return state;
+}
+
+async function writeTopicState(env, key, state) {
+  await env.OUTRO_STORE.put(key, JSON.stringify(state));
+}
+
+async function readTopicState(env, chatId, threadId) {
+  if (!env.OUTRO_STORE) return defaultTopicState();
+  const key = topicKey(chatId, threadId);
   try {
-    return await env.OUTRO_STORE.get(key);
+    const raw = await env.OUTRO_STORE.get(key);
+    if (raw) return parseTopicState(raw);
+    // Migrasi format lama: key tanpa awalan "topic:" berisi URL outro polos.
+    const legacyRaw = await env.OUTRO_STORE.get(legacyTopicKey(chatId, threadId));
+    if (legacyRaw) {
+      const state = parseTopicState(legacyRaw);
+      await writeTopicState(env, key, state);
+      await env.OUTRO_STORE.delete(legacyTopicKey(chatId, threadId));
+      return state;
+    }
+    return defaultTopicState();
   } catch (err) {
     console.error("Gagal membaca OUTRO_STORE:", err);
-    return null;
+    return defaultTopicState();
   }
 }
 
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
-  "Setiap topik punya folder aset (outro) sendiri:",
+  "Setiap topik punya folder Video Utama dan folder Video Akhir (outro) sendiri:",
   "",
-  "1️⃣ Kirim link folder Google Drive berisi klip outro ke topik ini",
-  "    untuk menyimpan folder aset topik ini. Kirim link baru kapan pun",
-  "    untuk menggantinya. Ketik /cekfolder untuk melihat link tersimpan",
-  "    dan /stok untuk ringkasan status topik ini.",
+  "1️⃣ Atur folder topik ini dengan salah satu cara:",
+  "    • Ketik /utama lalu kirim link folder Video Utama, dan /outro",
+  "      lalu kirim link folder Video Akhir (alur tanya-jawab 2 langkah).",
+  "    • Cara langsung: /utama <link> atau /outro <link>.",
+  "    • Kirim 2 link Drive sekaligus dalam satu pesan",
+  "      (link ke-1 = Video Utama, link ke-2 = Outro).",
+  "    Ketik /cekfolder untuk melihat folder tersimpan dan /stok untuk",
+  "    ringkasan status stok topik ini.",
   "",
   "2️⃣ Kirim file video utama ke topik ini untuk memproses render.",
   "    Tulis caption pada video bila ingin memakai teks hook;",
@@ -118,10 +191,11 @@ const USAGE_TEXT = [
   "",
   "Perintah (boleh berakhiran @username_bot di grup):",
   "/start — panduan ini",
-  "/utama — cara mengirim video utama",
-  "/cekfolder atau /outro — lihat link folder aset topik ini",
+  "/utama — atur folder Video Utama (lalu kirim linknya)",
+  "/outro — atur folder Video Akhir/Outro (lalu kirim linknya)",
+  "/cekfolder — lihat folder Video Utama & Outro tersimpan",
   "/stok — ringkasan status stok topik ini",
-  "/resetstok — hapus link folder tersimpan topik ini",
+  "/resetstok — reset stok terpakai topik ini",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
 
@@ -179,46 +253,99 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
-        if (name === "utama") {
+        if (name === "utama" || name === "outro") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const field = name === "utama" ? "main_url" : "outro_url";
+          const urls = extractDriveLinks(text);
+          const state = await readTopicState(env, chatId, threadId);
+
+          if (urls.length >= 2) {
+            state.main_url = urls[0];
+            state.outro_url = urls[1];
+            state.used_files = [];
+            state.awaiting_field = null;
+            state.awaiting_count = false;
+            await writeTopicState(env, key, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                "✅ Folder Video Utama dan Folder Video Akhir (Outro) berhasil disimpan.",
+                `📂 Video Utama: ${state.main_url}`,
+                `🎬 Video Akhir (Outro): ${state.outro_url}`,
+                "📦 Stok direset (used_files dikosongkan).",
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+
+          if (urls.length === 1) {
+            state[field] = urls[0];
+            if (field === "main_url") state.used_files = [];
+            state.awaiting_field = null;
+            state.awaiting_count = false;
+            await writeTopicState(env, key, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              field === "main_url"
+                ? [
+                    "✅ Folder Video Utama berhasil disimpan dan stok direset.",
+                    `📂 Video Utama: ${state.main_url}`,
+                    "📦 Stok terpakai: 0 (used_files dikosongkan).",
+                    "Ketik /cekfolder untuk melihat folder tersimpan.",
+                  ].join("\n")
+                : [
+                    "✅ Folder Video Akhir (Outro) berhasil disimpan.",
+                    `🎬 Video Akhir (Outro): ${state.outro_url}`,
+                    "Ketik /cekfolder untuk melihat folder tersimpan.",
+                  ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+
+          // Tanpa URL (mis. diklik dari menu grup): mulai alur 2 langkah.
+          state.awaiting_field = field;
+          state.awaiting_count = false;
+          await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
             chatId,
-            [
-              "🎬 Video utama topik ini",
-              "Sumber: kirim langsung file video ke topik ini (video biasa atau dokumen video), bukan folder Drive.",
-              "Caption pada video dipakai sebagai teks hook di video utama; tanpa caption, video bersih tanpa teks.",
-              "Batas ukuran: maks. 20 MB (batas unduhan Bot API).",
-              "Folder outro topik ini: ketik /cekfolder. Hasil render dikirim balik ke topik ini dengan pesan status progres.",
-            ].join("\n"),
+            field === "main_url"
+              ? "📂 Silakan kirim/tempel link folder Google Drive untuk VIDEO UTAMA di topik ini:"
+              : "🎬 Silakan kirim/tempel link folder Google Drive untuk VIDEO AKHIR (OUTRO) di topik ini:",
             threadId
           );
           return new Response("OK", { status: 200 });
         }
 
-        if (name === "cekfolder" || name === "outro") {
+        if (name === "cekfolder") {
           if (!env.OUTRO_STORE) {
             await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
             return new Response("OK", { status: 200 });
           }
-          const saved = await kvGetOutro(env, key);
+          const state = await readTopicState(env, chatId, threadId);
           await sendTelegramMessage(
             env,
             chatId,
-            saved
-              ? [
-                  "📁 Status folder aset topik ini",
-                  `🔗 Link tersimpan: ${saved}`,
-                  "✅ Status: tersimpan dan siap dipakai render.",
-                  "",
-                  "Kirim link folder Drive baru untuk menggantinya, atau kirim video untuk mulai render.",
-                ].join("\n")
-              : [
-                  "📁 Status folder aset topik ini",
-                  "🔗 Link tersimpan: (belum ada)",
-                  "⚠️ Status: belum diatur.",
-                  "",
-                  "Kirim link folder Google Drive berisi klip outro ke topik ini untuk menyimpannya.",
-                ].join("\n"),
+            [
+              "📁 Status folder topik ini",
+              `📂 Video Utama: ${state.main_url || "(belum diatur)"}`,
+              `🎬 Video Akhir (Outro): ${state.outro_url || "(belum diatur)"}`,
+              `📦 Stok terpakai: ${state.used_files.length} file`,
+              ...(state.awaiting_field
+                ? [
+                    `⏳ Menunggu link ${state.awaiting_field === "main_url" ? "Video Utama" : "Video Akhir (Outro)"} — kirim link folder Drive berikutnya.`,
+                  ]
+                : []),
+              "",
+              "Ketik /utama atau /outro untuk mengatur folder, atau kirim video untuk mulai render.",
+            ].join("\n"),
             threadId
           );
           return new Response("OK", { status: 200 });
@@ -229,23 +356,20 @@ async function handleTelegramUpdate(request, env) {
             await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
             return new Response("OK", { status: 200 });
           }
-          const saved = await kvGetOutro(env, key);
+          const state = await readTopicState(env, chatId, threadId);
           await sendTelegramMessage(
             env,
             chatId,
-            saved
-              ? [
-                  "📦 Status stok topik ini",
-                  `📁 Folder outro: tersimpan (${saved})`,
-                  "🎞️ Jumlah klip outro: dihitung dan dilaporkan pada pesan progres saat render berjalan.",
-                  "✅ Siap render: kirim file video ke topik ini.",
-                ].join("\n")
-              : [
-                  "📦 Status stok topik ini",
-                  "📁 Folder outro: belum tersimpan.",
-                  "🎞️ Jumlah klip outro: belum dapat dihitung.",
-                  "⚠️ Kirim link folder Google Drive berisi klip outro ke topik ini terlebih dahulu.",
-                ].join("\n"),
+            [
+              "📦 Status stok topik ini",
+              `📂 Folder Video Utama: ${state.main_url || "belum diatur (ketik /utama)"}`,
+              `📦 Stok terpakai: ${state.used_files.length} file`,
+              `🎬 Folder Video Akhir (Outro): ${state.outro_url || "belum diatur (ketik /outro)"}`,
+              "🎞️ Jumlah klip outro: dihitung dan dilaporkan pada pesan progres saat render berjalan.",
+              state.outro_url
+                ? "✅ Siap render: kirim file video ke topik ini."
+                : "⚠️ Atur folder outro terlebih dahulu dengan /outro.",
+            ].join("\n"),
             threadId
           );
           return new Response("OK", { status: 200 });
@@ -256,22 +380,22 @@ async function handleTelegramUpdate(request, env) {
             await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
             return new Response("OK", { status: 200 });
           }
-          const saved = await kvGetOutro(env, key);
-          await env.OUTRO_STORE.delete(key);
+          const state = await readTopicState(env, chatId, threadId);
+          const usedCount = state.used_files.length;
+          state.used_files = [];
+          state.awaiting_field = null;
+          state.awaiting_count = false;
+          await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
             chatId,
-            saved
-              ? [
-                  "🧹 Stok topik ini berhasil direset.",
-                  "Link folder outro tersimpan telah dihapus; topik ini kembali memakai folder default bila tersedia.",
-                  "Kirim link folder Google Drive baru ke topik ini untuk menyimpan folder aset lagi.",
-                ].join("\n")
-              : [
-                  "🧹 Topik ini sudah bersih.",
-                  "Tidak ada link folder outro tersimpan yang perlu direset.",
-                  "Kirim link folder Google Drive ke topik ini untuk menyimpan folder aset.",
-                ].join("\n"),
+            [
+              "🧹 Stok topik ini berhasil direset.",
+              usedCount > 0
+                ? `📦 ${usedCount} file terpakai dibersihkan; stok terpakai kembali 0.`
+                : "📦 Stok terpakai memang sudah 0.",
+              "Folder Video Utama dan Outro tersimpan tidak berubah. Ketik /cekfolder untuk melihatnya.",
+            ].join("\n"),
             threadId
           );
           return new Response("OK", { status: 200 });
@@ -283,13 +407,14 @@ async function handleTelegramUpdate(request, env) {
 
       const video = extractVideo(msg);
 
-      // Pesan bukan video yang mengandung link Drive -> simpan sebagai
-      // folder aset topik ini.
+      // Pesan bukan video yang mengandung link Drive -> simpan folder
+      // topik ini mengikuti state awaiting / aturan 2 link / cara lama.
       if (!video) {
-        const driveUrl = extractDriveLink(msg.text || msg.caption || "");
-        if (!driveUrl) {
+        const urls = extractDriveLinks(msg.text || msg.caption || "");
+        if (urls.length === 0) {
           // Pesan teks biasa tanpa link Drive diabaikan diam-diam agar
-          // bot tidak membalas setiap obrolan di grup.
+          // bot tidak membalas setiap obrolan di grup. State awaiting
+          // (bila ada) tetap menunggu link berikutnya.
           return new Response("OK", { status: 200 });
         }
         if (!env.OUTRO_STORE) {
@@ -301,7 +426,74 @@ async function handleTelegramUpdate(request, env) {
           );
           return new Response("OK", { status: 200 });
         }
-        await env.OUTRO_STORE.put(key, driveUrl);
+
+        const state = await readTopicState(env, chatId, threadId);
+
+        if (urls.length >= 2) {
+          state.main_url = urls[0];
+          state.outro_url = urls[1];
+          state.used_files = [];
+          state.awaiting_field = null;
+          state.awaiting_count = false;
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              "✅ Folder Video Utama dan Folder Video Akhir (Outro) berhasil disimpan.",
+              `📂 Video Utama: ${state.main_url}`,
+              `🎬 Video Akhir (Outro): ${state.outro_url}`,
+              "📦 Stok direset (used_files dikosongkan).",
+              "Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+            ].join("\n"),
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (state.awaiting_field === "main_url") {
+          state.main_url = urls[0];
+          state.used_files = [];
+          state.awaiting_field = null;
+          state.awaiting_count = false;
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              "✅ Folder Video Utama berhasil disimpan dan stok direset.",
+              `📂 Video Utama: ${state.main_url}`,
+              "📦 Stok terpakai: 0 (used_files dikosongkan).",
+              "Ketik /outro untuk mengatur folder Video Akhir, atau /cekfolder untuk melihat folder tersimpan.",
+            ].join("\n"),
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (state.awaiting_field === "outro_url") {
+          state.outro_url = urls[0];
+          state.awaiting_field = null;
+          state.awaiting_count = false;
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              "✅ Folder Video Akhir (Outro) berhasil disimpan.",
+              `🎬 Video Akhir (Outro): ${state.outro_url}`,
+              "Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+            ].join("\n"),
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        // Cara lama: 1 link tanpa perintah -> folder outro topik ini.
+        state.outro_url = urls[0];
+        state.awaiting_field = null;
+        state.awaiting_count = false;
+        await writeTopicState(env, key, state);
         await sendTelegramMessage(
           env,
           chatId,
@@ -309,9 +501,10 @@ async function handleTelegramUpdate(request, env) {
             "✅ Link folder aset untuk topik ini berhasil disimpan! Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
             "",
             "📁 Ringkasan status topik ini",
-            `🔗 Folder outro: ${driveUrl}`,
+            `📂 Folder Video Utama: ${state.main_url || "(belum diatur)"}`,
+            `🎬 Folder outro: ${state.outro_url}`,
             "✅ Status: siap render.",
-            "ℹ️ Ketik /cekfolder untuk melihat link tersimpan, /stok untuk status stok, atau kirim link baru untuk mengganti folder.",
+            "ℹ️ Ketik /cekfolder untuk melihat folder tersimpan, /stok untuk status stok, atau /utama dan /outro untuk mengatur folder.",
           ].join("\n"),
           threadId
         );
@@ -349,7 +542,8 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
-      const savedOutroUrl = await kvGetOutro(env, key);
+      const topicState = await readTopicState(env, chatId, threadId);
+      const savedOutroUrl = topicState.outro_url;
 
       const dispatchResponse = await fetch(
         `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
@@ -371,6 +565,7 @@ async function handleTelegramUpdate(request, env) {
               file_id: fileId,
               hook_text: hookText,
               outro_drive_url: savedOutroUrl || "",
+              main_url: topicState.main_url || "",
             },
           }),
         }

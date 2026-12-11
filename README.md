@@ -66,7 +66,7 @@ Worker membutuhkan variabel/secrets berikut:
 | `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
-| `OUTRO_STORE` | KV binding | KV namespace penyimpan link folder outro per topik, key `chat_id:thread_id` (`general` untuk chat tanpa topik) |
+| `OUTRO_STORE` | KV binding | KV namespace penyimpan state JSON per topik, key `topic:chat_id:thread_id` (`general` untuk chat tanpa topik) |
 
 Buat KV namespace-nya, isi `id`-nya di `worker/wrangler.toml`, lalu deploy:
 
@@ -100,14 +100,24 @@ Alur per topik:
    outro. Tanpa caption, video diproses bersih tanpa teks.
 
 Perintah bot (di grup boleh ditulis dengan akhiran `@username_bot`,
-mis. `/start@namabot`): `/start` panduan, `/utama` cara mengirim video
-utama, `/cekfolder` (alias `/outro`) link folder tersimpan, `/stok`
-status stok topik, `/resetstok` menghapus link folder tersimpan topik,
-`/id` menampilkan chat ID dan thread ID. Bila binding KV `OUTRO_STORE`
-belum terpasang, perintah tanpa KV (`/start`, `/utama`, `/id`) tetap
-dibalas normal, sedangkan perintah yang membutuhkan KV membalas
-peringatan jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram
-tidak macet.
+mis. `/start@namabot`): `/start` panduan, `/utama` mengatur folder
+Video Utama, `/outro` mengatur folder Video Akhir (Outro),
+`/cekfolder` melihat folder tersimpan, `/stok` status stok topik,
+`/resetstok` mereset stok terpakai, `/id` menampilkan chat ID dan
+thread ID. `/utama` dan `/outro` mendukung alur tanya-jawab 2 langkah:
+ketik perintahnya (mis. dari menu grup), bot meminta link, lalu kirim
+link folder Drive berikutnya untuk menyimpannya. Cara langsung juga
+tetap bisa: `/utama <link>`, `/outro <link>`, mengirim 2 link Drive
+sekaligus dalam satu pesan (link ke-1 = Video Utama, link ke-2 =
+Outro), atau 1 link tanpa perintah (disimpan sebagai folder outro).
+State tiap topik disimpan sebagai JSON di KV dengan key
+`topic:<chat_id>:<thread_id|general>` berisi `main_url`, `outro_url`,
+`used_files`, `awaiting_field`, dan `awaiting_count`; menyimpan folder
+Video Utama baru mereset `used_files`. Bila binding KV `OUTRO_STORE`
+belum terpasang, perintah tanpa KV (`/start`, `/id`) tetap dibalas
+normal, sedangkan perintah yang membutuhkan KV membalas peringatan
+jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram tidak
+macet.
 
 Bot membalas "⏳ Permintaan diterima! Sedang menyiapkan server untuk
 membuat 1 video...", lalu satu pesan status progres di topik yang sama
