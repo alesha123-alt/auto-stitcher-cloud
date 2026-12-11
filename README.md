@@ -68,6 +68,7 @@ Worker membutuhkan variabel/secrets berikut:
 | Variabel | Jenis | Isi |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | secret | Token bot Telegram |
+| `TELEGRAM_WEBHOOK_SECRET` | secret | (Sangat disarankan) Secret verifikasi webhook: Worker hanya menerima request Telegram yang header `X-Telegram-Bot-Api-Secret-Token`-nya cocok. Tanpa ini, siapa pun yang menemukan URL Worker dapat mengirim update palsu. Nilai yang sama dipasang sebagai `secret_token` saat `setWebhook`. Endpoint `/mark-used` tidak memakai secret ini |
 | `GITHUB_OWNER` | var | `alesha123-alt` |
 | `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
@@ -82,16 +83,30 @@ cd worker
 npx wrangler kv namespace create OUTRO_STORE
 # ganti REPLACE_WITH_KV_NAMESPACE_ID di wrangler.toml dengan id hasilnya
 npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_PAT
 npx wrangler secret put MARK_USED_SECRET
 npx wrangler deploy
 ```
 
-Lalu arahkan webhook Telegram ke URL Worker:
+Lalu arahkan webhook Telegram ke URL Worker, sekalian pasang
+`secret_token` yang nilainya sama persis dengan secret
+`TELEGRAM_WEBHOOK_SECRET` di atas (1–256 karakter, hanya
+`A-Z a-z 0-9 _ -`; mis. hasil `openssl rand -hex 32`):
 
+```bash
+curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"<URL_WORKER>","secret_token":"<NILAI_TELEGRAM_WEBHOOK_SECRET>"}'
 ```
-https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=<URL_WORKER>
-```
+
+Cek status webhook kapan pun lewat `getWebhookInfo`
+(`https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo`) —
+`last_error_message` menunjukkan bila Telegram gagal menghubungi
+Worker, mis. karena secret tidak cocok (HTTP 401). Tanpa
+`TELEGRAM_WEBHOOK_SECRET` terpasang, Worker menerima webhook seperti
+sebelumnya (field `secret_token` boleh dihilangkan), tetapi URL
+Worker yang publik tidak terlindungi dari update palsu.
 
 ## Cara memakai
 

@@ -2,6 +2,9 @@
 # Deploy:  cd worker && npx wrangler deploy
 # Secret (jangan ditulis di file ini), pasang dengan:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+# (sangat disarankan; nilai yang sama dipasang sebagai secret_token
+#  saat memanggil setWebhook Telegram)
 #   npx wrangler secret put GITHUB_PAT
 #   npx wrangler secret put MARK_USED_SECRET   (nilai sama dengan secret
 #   MARK_USED_SECRET di GitHub Actions, untuk endpoint POST /mark-used)

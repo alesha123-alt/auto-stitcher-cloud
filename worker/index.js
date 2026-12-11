@@ -10,6 +10,13 @@
 //
 // Environment variables / secrets yang dibutuhkan:
 //   TELEGRAM_BOT_TOKEN  token bot Telegram
+//   TELEGRAM_WEBHOOK_SECRET (opsional, sangat disarankan) secret webhook:
+//                       bila dipasang, hanya request Telegram dengan header
+//                       X-Telegram-Bot-Api-Secret-Token yang cocok yang
+//                       diterima. Pasang nilai yang sama sebagai
+//                       secret_token saat memanggil setWebhook. Endpoint
+//                       /mark-used tidak memakai secret ini (ia punya
+//                       MARK_USED_SECRET sendiri).
 //   GITHUB_OWNER        pemilik repo, mis. "alesha123-alt"
 //   GITHUB_REPO         nama repo, mis. "auto-stitcher-cloud"
 //   GITHUB_PAT          Personal Access Token GitHub untuk repository_dispatch
@@ -38,6 +45,18 @@ async function sendTelegramMessage(env, chatId, text, threadId) {
   } catch (err) {
     console.error("Gagal mengirim pesan Telegram:", err);
   }
+}
+
+// Perbandingan string waktu-konstan agar secret tidak bocor lewat
+// perbedaan waktu respons.
+function timingSafeEqual(a, b) {
+  const enc = new TextEncoder();
+  const ba = enc.encode(a || "");
+  const bb = enc.encode(b || "");
+  if (ba.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  return diff === 0;
 }
 
 function topicKey(chatId, threadId) {
@@ -876,7 +895,12 @@ async function handleMarkUsed(request, env) {
       503
     );
   }
-  if (request.headers.get("X-Mark-Used-Secret") !== env.MARK_USED_SECRET) {
+  if (
+    !timingSafeEqual(
+      request.headers.get("X-Mark-Used-Secret") || "",
+      env.MARK_USED_SECRET
+    )
+  ) {
     return jsonResponse({ ok: false, error: "secret tidak valid" }, 401);
   }
   let body;
@@ -925,6 +949,26 @@ export default {
       } catch (err) {
         console.error("Mark-used error:", err);
         return jsonResponse({ ok: false, error: "error internal" }, 500);
+      }
+    }
+    // Verifikasi asal webhook Telegram. URL Worker bersifat publik,
+    // jadi tanpa pemeriksaan ini siapa pun yang menemukan URL-nya
+    // dapat mengirim update Telegram palsu (memicu render GitHub
+    // Actions, menimpa link folder topik, atau mengacaukan state KV).
+    // Bila secret TELEGRAM_WEBHOOK_SECRET dipasang, hanya request
+    // yang membawa header X-Telegram-Bot-Api-Secret-Token yang cocok
+    // yang diproses; Telegram mengirim header itu bila setWebhook
+    // dipanggil dengan secret_token yang sama. Pemeriksaan ini hanya
+    // untuk webhook Telegram — endpoint /mark-used di atas sudah
+    // ditangani lebih dulu dengan secret-nya sendiri. Tanpa secret
+    // terpasang, perilaku lama dipertahankan agar webhook yang sudah
+    // berjalan tidak putus.
+    if (env.TELEGRAM_WEBHOOK_SECRET) {
+      const provided =
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+      if (!timingSafeEqual(provided, env.TELEGRAM_WEBHOOK_SECRET)) {
+        console.error("Webhook ditolak: secret token tidak cocok.");
+        return new Response("Unauthorized", { status: 401 });
       }
     }
     try {
