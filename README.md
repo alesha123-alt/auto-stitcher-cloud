@@ -70,6 +70,7 @@ Worker membutuhkan variabel/secrets berikut:
 | `TELEGRAM_WEBHOOK_SECRET` | secret | (Sangat disarankan) Secret verifikasi webhook: Worker hanya menerima request Telegram yang header `X-Telegram-Bot-Api-Secret-Token`-nya cocok. Tanpa ini, siapa pun yang menemukan URL Worker dapat mengirim update palsu. Nilai yang sama dipasang sebagai `secret_token` saat `setWebhook`. Endpoint `/mark-used` tidak memakai secret ini |
 | `GITHUB_OWNER` | var | `alesha123-alt` |
 | `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
+| `ALLOWED_CHAT_IDS` | var | (Opsional) Daftar chat ID grup yang diizinkan memakai bot, dipisah koma. Grup di luar daftar diabaikan diam-diam (kecuali `/id` untuk melihat ID grup baru); chat pribadi selalu diizinkan. Kosong = semua grup diizinkan. Diatur di `wrangler.toml` bagian `[vars]` atau dashboard Cloudflare Worker → Settings → Variables |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
 | `MARK_USED_SECRET` | secret | Secret endpoint `POST /mark-used`; samakan dengan secret GitHub `MARK_USED_SECRET` |
@@ -189,22 +190,31 @@ dikirim langsung ke chat tidak diproses sama sekali.
 
 ## Perilaku render
 
-- Outro dipilih acak per video utama; titik potong 3 detik juga acak.
+- Outro dipilih acak per video utama dengan aturan anti-ulang: outro
+  tidak sama dua kali berurutan (termasuk terhadap video terakhir
+  batch sebelumnya), dan bila outro yang sama terpakai lagi, titik
+  potong 3 detiknya berbeda minimal 1 detik dari pemakaian
+  sebelumnya. Outro terakhir dicatat Worker lewat `/mark-used`.
 - Video dinormalisasi ke 1080×1920 (`scale` Lanczos + `crop`), 30 fps,
-  `yuv420p`; audio stereo 44100 Hz. Video tanpa trek audio diberi trek
-  hening agar penggabungan tidak error.
+  `yuv420p`, **tanpa trek audio** (audio sumber dibuang).
 - Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 High
-  Profile level 4.2, preset `ultrafast`, CRF 23 + AAC 128k dengan
+  Profile level 4.2, preset `ultrafast`, CRF 23 dengan
   `+faststart`, dikirim via `sendVideo` dengan `width=1080`,
   `height=1920`, dan `supports_streaming=true` agar Telegram menampilkan
   resolusi penuh. Bila hasil CRF 23 melebihi batas kirim Telegram 50 MB,
   render otomatis turun tangga kualitas (CRF 28, lalu CRF 32) sampai
   dapat dikirim.
+- Kecepatan: isi folder Drive didata tanpa mengunduh semua file
+  (`gdown` `skip_download`), lalu hanya video terpilih yang diunduh
+  (paralel) dan di-render paralel; kualitas encode tidak diturunkan.
+  Satu render per topik pada satu waktu: perintah `buatkan video`
+  saat render topik yang sama masih berjalan dijawab "masih
+  berjalan", dan workflow memakai concurrency per topik.
 - Bila folder Video Utama/Outro topik belum diatur atau kosong/gagal
   diunduh, bot mengirim pesan error yang jelas ke chat dan workflow
   berhenti dengan status gagal.
 
-- Batch anti-duplikat: skrip mengunduh folder Video Utama dan Outro,
+- Batch anti-duplikat: skrip mendata folder Video Utama dan Outro,
   mengecualikan file yang ada di `used_files`, lalu memproses sebanyak
   `count` video belum terpakai (atau sebanyak stok yang tersedia bila
   kurang, dengan peringatan sisa stok; berhenti dengan pesan jelas

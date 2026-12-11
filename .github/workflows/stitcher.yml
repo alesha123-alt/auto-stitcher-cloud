@@ -8,6 +8,11 @@ jobs:
   stitch:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Satu render per topik pada satu waktu: run topik yang sama
+    # antre (tidak dibatalkan), topik berbeda tetap paralel.
+    concurrency:
+      group: stitch-${{ github.event.client_payload.topic_key }}
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,6 +25,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache paket pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-gdown-requests-py312-v1
+
       - name: Instal dependensi Python
         run: pip install gdown requests
 
@@ -30,6 +41,8 @@ jobs:
           OUTRO_URL: ${{ github.event.client_payload.outro_url }}
           COUNT: ${{ github.event.client_payload.count || '1' }}
           USED_FILES: ${{ toJSON(github.event.client_payload.used_files) }}
+          LAST_OUTRO_ID: ${{ github.event.client_payload.last_outro_id }}
+          LAST_OUTRO_START: ${{ github.event.client_payload.last_outro_start }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
           TOPIC_KEY: ${{ github.event.client_payload.topic_key }}

@@ -5,13 +5,19 @@ Auto-Stitcher Cloud — pipeline render video otomatis (batch Google Drive).
 Alur:
   Worker mengirim repository_dispatch stitch_batch berisi folder
   Video Utama (main_url), folder Video Akhir/Outro (outro_url), jumlah
-  video (count), dan daftar file terpakai (used_files)
-    -> unduh kedua folder Google Drive (gdown)
+  video (count), daftar file terpakai (used_files), dan outro terakhir
+  yang dipakai (last_outro_id/last_outro_start)
+    -> daftar isi kedua folder Google Drive tanpa mengunduh semua file
+       (gdown skip_download), unduh hanya video terpilih secara paralel
     -> ambil count video utama yang belum terpakai (anti-duplikat)
-    -> gabungkan tiap video utama dengan potongan acak 3 detik outro
+    -> gabungkan tiap video utama dengan potongan 3 detik outro acak
+       (outro tidak sama dua kali berurutan; bila outro yang sama
+       terpakai lagi, titik potongnya berbeda minimal 1 detik)
+    -> render tanpa trek audio, paralel, kualitas tidak diturunkan
     -> kirim tiap hasil MP4 ke Telegram (sendVideo)
-    -> laporkan file baru terpakai ke Worker (POST /mark-used) agar
-       used_files di KV ter-update
+    -> laporkan file baru terpakai + outro terpilih ke Worker
+       (POST /mark-used), lalu tandai batch selesai (batch_done) agar
+       kunci render topik dibuka
 
 Environment variables:
   TELEGRAM_BOT_TOKEN  (wajib)  token bot Telegram
@@ -24,6 +30,8 @@ Environment variables:
                       bulat 1..30
   USED_FILES          (opsional) JSON array nama/path file video utama
                       yang sudah terpakai
+  LAST_OUTRO_ID       (opsional) id relatif outro terakhir yang dipakai
+  LAST_OUTRO_START    (opsional) titik potong (detik) outro terakhir
   TOPIC_KEY           (opsional) key KV topik untuk sinkronisasi
                       used_files, mis. "topic:-100xxx:123"
   WORKER_URL          (opsional) URL Worker untuk POST /mark-used
@@ -36,6 +44,7 @@ import random
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import gdown
@@ -52,6 +61,8 @@ MAIN_URL = os.environ.get("MAIN_URL", "").strip()
 OUTRO_URL = os.environ.get("OUTRO_URL", "").strip()
 COUNT_RAW = os.environ.get("COUNT", "1").strip()
 USED_FILES_RAW = os.environ.get("USED_FILES", "").strip()
+LAST_OUTRO_ID = os.environ.get("LAST_OUTRO_ID", "").strip()
+LAST_OUTRO_START_RAW = os.environ.get("LAST_OUTRO_START", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
 MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
@@ -68,17 +79,24 @@ MAX_TELEGRAM_SEND_BYTES = 50 * 1024 * 1024
 
 # Tangga kualitas render: preset ultrafast CRF 23 agar render batch
 # cepat di GitHub Actions; turun hanya bila hasil render melebihi
-# batas kirim Telegram 50 MB.
+# batas kirim Telegram 50 MB. Output tanpa trek audio.
 QUALITY_LADDER = [
-    {"crf": 23, "preset": "ultrafast", "audio_bitrate": "128k"},
-    {"crf": 28, "preset": "ultrafast", "audio_bitrate": "96k"},
-    {"crf": 32, "preset": "ultrafast", "audio_bitrate": "64k"},
+    {"crf": 23, "preset": "ultrafast"},
+    {"crf": 28, "preset": "ultrafast"},
+    {"crf": 32, "preset": "ultrafast"},
 ]
 
 OUTRO_CLIP_SECONDS = 3.0
+# Bila outro yang sama terpakai lagi, titik potongnya wajib berbeda
+# minimal sekian detik dari pemakaian sebelumnya.
+OUTRO_MIN_START_DIFF = 1.0
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 TARGET_FPS = 30
+
+# Unduhan dan render berjalan paralel dengan batas ini agar runner
+# tidak kehabisan CPU/memori.
+PARALLEL_WORKERS = 3
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -95,6 +113,16 @@ def thread_id_value():
         value = int(THREAD_ID_RAW)
         return value if value != 1 else None
     return None
+
+
+def parse_last_outro_start():
+    """Baca LAST_OUTRO_START sebagai float; kosong/rusak -> None."""
+    if not LAST_OUTRO_START_RAW:
+        return None
+    try:
+        return float(LAST_OUTRO_START_RAW)
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -303,9 +331,11 @@ def fail_with_telegram(message):
 
     Bila pesan status progres aktif, pesan itu diubah menjadi status
     error agar tidak tertinggal dalam keadaan "sedang memproses";
-    bila edit gagal, kirim pesan error baru sebagai cadangan.
+    bila edit gagal, kirim pesan error baru sebagai cadangan. Kunci
+    render topik dibuka (batch_done) agar topik tidak terkunci.
     """
     print(f"[error] {message}", file=sys.stderr, flush=True)
+    report_batch_done()
     error_text = f"❌ Auto-Stitcher gagal:\n{message}"
     if not edit_status(STATUS_MESSAGE_ID, error_text):
         send_telegram_message(error_text)
@@ -313,7 +343,7 @@ def fail_with_telegram(message):
 
 
 # ---------------------------------------------------------------------------
-# Unduh & pencarian file
+# Daftar & unduh selektif folder Drive
 # ---------------------------------------------------------------------------
 
 SEND_MAIN_LINK_HINT = (
@@ -327,16 +357,63 @@ SEND_OUTRO_LINK_HINT = (
 )
 
 
-def download_drive_folder(url, output_dir, label, hint=SEND_OUTRO_LINK_HINT):
-    """
-    Unduh isi folder Google Drive apa pun nama foldernya ke output_dir.
+def _is_video_name(name):
+    return Path(str(name)).suffix.lower() in VIDEO_EXTENSIONS
 
-    Isi lama output_dir dibersihkan dulu agar kandidat tidak tercampur
-    sisa unduhan sebelumnya. Gagal -> error Telegram + exit(1).
+
+def list_drive_videos(url, output_dir, label, hint):
+    """
+    Daftar video di folder Drive tanpa mengunduh semuanya.
+
+    Mengembalikan list dict {rel_id, drive_id, local_path} terurut
+    berdasarkan rel_id (path relatif stabil, mis. 'sub/clip.mp4').
+    Bila listing selektif gagal, jatuh ke unduhan folder penuh lalu
+    pindai file lokal (drive_id None = sudah terunduh).
     """
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[drive] Mendata folder {label} ...", flush=True)
+    listing = None
+    try:
+        listing = gdown.download_folder(
+            url=url,
+            output=str(output_dir),
+            quiet=True,
+            use_cookies=False,
+            skip_download=True,
+        )
+    except Exception as exc:  # gdown dapat melempar berbagai jenis error
+        print(
+            f"[drive] Listing selektif {label} gagal ({exc}); "
+            "jatuh ke unduhan folder penuh.",
+            flush=True,
+        )
+    if listing:
+        videos = []
+        seen = set()
+        for item in listing:
+            rel_id = str(getattr(item, "path", "")).replace("\\", "/")
+            if not rel_id or not _is_video_name(rel_id):
+                continue
+            if rel_id in seen:
+                continue
+            seen.add(rel_id)
+            videos.append(
+                {
+                    "rel_id": rel_id,
+                    "drive_id": getattr(item, "id", None),
+                    "local_path": output_dir / rel_id,
+                }
+            )
+        videos.sort(key=lambda v: v["rel_id"].lower())
+        print(
+            f"[drive] Folder {label}: {len(videos)} video terdata "
+            "(belum diunduh).",
+            flush=True,
+        )
+        return videos
+    # Cadangan: unduh seluruh folder lalu pindai file lokal.
     print(f"[download] Mengunduh folder {label} ke {output_dir} ...", flush=True)
     try:
         result = gdown.download_folder(
@@ -349,13 +426,61 @@ def download_drive_folder(url, output_dir, label, hint=SEND_OUTRO_LINK_HINT):
         fail_with_telegram(
             f"Gagal mengunduh folder {label} dari Google Drive: {exc}. {hint}"
         )
-        return  # tidak tercapai, untuk penenang linter
+        return []  # tidak tercapai, untuk penenang linter
     if not result:
         fail_with_telegram(
             f"Folder {label} kosong atau tidak dapat diakses. "
             "Pastikan link folder Google Drive benar dan dibagikan "
             f"dengan akses 'siapa saja yang memiliki link'. {hint}"
         )
+    videos = []
+    for path in find_videos(output_dir):
+        videos.append(
+            {
+                "rel_id": file_id_for(path, output_dir),
+                "drive_id": None,
+                "local_path": path,
+            }
+        )
+    return videos
+
+
+def download_one(item):
+    """Unduh satu video terpilih; file yang sudah lokal dilewati."""
+    local_path = Path(item["local_path"])
+    if local_path.exists() and local_path.stat().st_size > 0:
+        return item
+    drive_id = item.get("drive_id")
+    if not drive_id:
+        raise RuntimeError(f"File {item['rel_id']} tidak ditemukan lokal.")
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    result = gdown.download(
+        url=f"https://drive.google.com/uc?id={drive_id}",
+        output=str(local_path),
+        quiet=True,
+        use_cookies=False,
+    )
+    if not result or not local_path.exists():
+        raise RuntimeError(f"Gagal mengunduh {item['rel_id']} dari Drive.")
+    return item
+
+
+def download_selected(items):
+    """Unduh daftar video terpilih secara paralel; gagal -> RuntimeError."""
+    if not items:
+        return
+    print(f"[download] Mengunduh {len(items)} video terpilih ...", flush=True)
+    errors = []
+    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
+        futures = {pool.submit(download_one, item): item for item in items}
+        for future in as_completed(futures):
+            item = futures[future]
+            try:
+                future.result()
+            except Exception as exc:
+                errors.append(f"{item['rel_id']}: {exc}")
+    if errors:
+        raise RuntimeError("Unduhan gagal: " + "; ".join(errors))
 
 
 def parse_count():
@@ -396,14 +521,8 @@ def file_id_for(path, root):
     return Path(path).relative_to(root).as_posix()
 
 
-def report_used_files(newly_used):
-    """
-    Laporkan file baru terpakai ke Worker (POST /mark-used).
-
-    Mengembalikan "ok", "failed", atau "skipped" (WORKER_URL/TOPIC_KEY
-    belum dikonfigurasi). Kegagalan sinkronisasi tidak menggagalkan
-    render yang sudah terkirim.
-    """
+def _mark_used_post(payload):
+    """POST /mark-used; mengembalikan 'ok'/'failed'/'skipped'."""
     if not WORKER_URL or not TOPIC_KEY:
         return "skipped"
     headers = {"Content-Type": "application/json"}
@@ -412,7 +531,7 @@ def report_used_files(newly_used):
     try:
         response = requests.post(
             f"{WORKER_URL.rstrip('/')}/mark-used",
-            json={"topic_key": TOPIC_KEY, "used_files": list(newly_used)},
+            json=payload,
             headers=headers,
             timeout=30,
         )
@@ -429,6 +548,27 @@ def report_used_files(newly_used):
         return "failed"
 
 
+def report_used_files(newly_used, outro_id=None, outro_start=None):
+    """
+    Laporkan file baru terpakai + outro terpilih ke Worker.
+
+    Mengembalikan "ok", "failed", atau "skipped" (WORKER_URL/TOPIC_KEY
+    belum dikonfigurasi). Kegagalan sinkronisasi tidak menggagalkan
+    render yang sudah terkirim.
+    """
+    payload = {"topic_key": TOPIC_KEY, "used_files": list(newly_used)}
+    if outro_id:
+        payload["outro_id"] = outro_id
+    if outro_start is not None:
+        payload["outro_start"] = outro_start
+    return _mark_used_post(payload)
+
+
+def report_batch_done():
+    """Tandai batch selesai agar kunci render topik dibuka Worker."""
+    return _mark_used_post({"topic_key": TOPIC_KEY, "batch_done": True})
+
+
 def find_videos(folder):
     """Cari semua file video secara rekursif, terurut berdasarkan path."""
     videos = [
@@ -443,26 +583,19 @@ def find_videos(folder):
 # ffprobe helpers
 # ---------------------------------------------------------------------------
 
-def run_probe(args):
-    result = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result
-
-
 def probe_duration(video_path):
     """Ambil durasi video (detik, float) via ffprobe."""
-    result = run_probe(
+    result = subprocess.run(
         [
             "ffprobe",
             "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(video_path),
-        ]
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     try:
         return float(result.stdout.strip())
@@ -473,79 +606,75 @@ def probe_duration(video_path):
         )
 
 
-def has_audio_stream(video_path):
-    """True bila video memiliki setidaknya satu trek audio."""
-    result = run_probe(
-        [
-            "ffprobe",
-            "-v", "error",
-            "-select_streams", "a",
-            "-show_entries", "stream=index",
-            "-of", "csv=p=0",
-            str(video_path),
-        ]
-    )
-    return bool(result.stdout.strip())
+# ---------------------------------------------------------------------------
+# Pemilihan outro anti-ulang
+# ---------------------------------------------------------------------------
+
+def pick_outro(outros, prev_outro_id):
+    """
+    Pilih outro acak yang berbeda dari outro sebelumnya.
+
+    Bila hanya ada satu outro, outro itu dipakai lagi (titik potongnya
+    yang dibedakan oleh pick_outro_start).
+    """
+    pool = [o for o in outros if o["rel_id"] != prev_outro_id]
+    if not pool:
+        pool = list(outros)
+    return random.choice(pool)
+
+
+def pick_outro_start(outro_duration, same_as_prev, prev_start):
+    """
+    Pilih titik potong acak untuk klip outro 3 detik.
+
+    Bila outro sama dengan pemakaian sebelumnya, titik potong wajib
+    berbeda minimal OUTRO_MIN_START_DIFF detik dari titik sebelumnya.
+    """
+    max_start = max(0.0, outro_duration - OUTRO_CLIP_SECONDS)
+    start = round(random.uniform(0.0, max_start), 2)
+    if not same_as_prev or prev_start is None:
+        return start
+    for _ in range(20):
+        if abs(start - prev_start) >= OUTRO_MIN_START_DIFF:
+            return start
+        start = round(random.uniform(0.0, max_start), 2)
+    # Rentang terlalu sempit untuk acak: geser paksa sejauh mungkin.
+    if prev_start + OUTRO_MIN_START_DIFF <= max_start:
+        return round(prev_start + OUTRO_MIN_START_DIFF, 2)
+    if prev_start - OUTRO_MIN_START_DIFF >= 0:
+        return round(prev_start - OUTRO_MIN_START_DIFF, 2)
+    return start
 
 
 # ---------------------------------------------------------------------------
-# Render satu pasangan video
+# Render satu pasangan video (tanpa audio)
 # ---------------------------------------------------------------------------
 
 VIDEO_NORMALIZE = (
     f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
     f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps={TARGET_FPS},format=yuv420p"
 )
-AUDIO_NORMALIZE = "aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS"
-
-
-def build_audio_filter(input_index, has_audio, segment_seconds, label):
-    """
-    Bangun rantai filter audio untuk satu segmen.
-
-    Bila sumber tidak memiliki trek audio, buat trek hening dengan
-    anullsrc agar filter concat tidak pernah error. Audio di-pad lalu
-    di-trim tepat sepanjang durasi segmen video agar sinkron.
-    """
-    duration = f"{segment_seconds:.3f}"
-    if has_audio:
-        return (
-            f"[{input_index}:a]{AUDIO_NORMALIZE},apad,atrim=0:{duration}[{label}]"
-        )
-    return (
-        f"anullsrc=r=44100:cl=stereo,{AUDIO_NORMALIZE},"
-        f"atrim=0:{duration}[{label}]"
-    )
 
 
 def process_one_video(
     main_path,
     outro_path,
     output_path,
+    start_time,
     crf=23,
     preset="ultrafast",
-    audio_bitrate="128k",
 ):
     """
-    Gabungkan satu video utama dengan potongan acak 3 detik dari outro.
+    Gabungkan satu video utama dengan potongan 3 detik outro.
 
-    Kualitas default: H.264 High Profile level 4.2, preset ultrafast,
-    CRF 23, audio AAC 128k — render cepat untuk batch di GitHub Actions.
-    Parameter crf/preset/audio_bitrate hanya diturunkan oleh tangga
+    Output tanpa trek audio. Kualitas default H.264 preset ultrafast
+    CRF 23; parameter crf/preset hanya diturunkan oleh tangga
     fallback ukuran file (lihat render_with_size_guard).
 
-    Mengembalikan dict berisi start_time dan durasi outro yang dipakai.
+    Mengembalikan dict berisi durasi utama dan titik potong outro.
     Melempar RuntimeError bila ffmpeg gagal.
     """
     main_duration = probe_duration(main_path)
-    outro_duration = probe_duration(outro_path)
-
-    max_start = max(0.0, outro_duration - OUTRO_CLIP_SECONDS)
-    start_time = round(random.uniform(0.0, max_start), 2)
-    clip_seconds = min(OUTRO_CLIP_SECONDS, max(0.0, outro_duration - start_time))
-
-    main_has_audio = has_audio_stream(main_path)
-    outro_has_audio = has_audio_stream(outro_path)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -554,9 +683,7 @@ def process_one_video(
         [
             f"[0:v]{VIDEO_NORMALIZE}[v0]",
             f"[1:v]{VIDEO_NORMALIZE}[v1]",
-            build_audio_filter(0, main_has_audio, main_duration, "a0"),
-            build_audio_filter(1, outro_has_audio, clip_seconds, "a1"),
-            "[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]",
+            "[v0][v1]concat=n=2:v=1:a=0[outv]",
         ]
     )
 
@@ -569,7 +696,7 @@ def process_one_video(
         "-i", str(outro_path),
         "-filter_complex", filter_complex,
         "-map", "[outv]",
-        "-map", "[outa]",
+        "-an",
         "-map_metadata", "-1",
         "-c:v", "libx264",
         "-preset", preset,
@@ -577,8 +704,6 @@ def process_one_video(
         "-profile:v", "high",
         "-level", "4.2",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", audio_bitrate,
         "-shortest",
         "-movflags", "+faststart",
         str(output_path),
@@ -594,23 +719,12 @@ def process_one_video(
     return {
         "main_duration": main_duration,
         "start_time": start_time,
-        "outro_duration": outro_duration,
-        "clip_seconds": clip_seconds,
-        "main_has_audio": main_has_audio,
-        "outro_has_audio": outro_has_audio,
         "crf": crf,
         "preset": preset,
-        "audio_bitrate": audio_bitrate,
     }
 
 
-def render_with_size_guard(
-    main_path,
-    outro_path,
-    output_path,
-    status_id=None,
-    progress_label="1/1",
-):
+def render_with_size_guard(main_path, outro_path, output_path, start_time):
     """
     Render dengan preset ultrafast CRF 23, turun tangga kualitas
     hanya bila hasil melebihi batas kirim Telegram 50 MB.
@@ -620,23 +734,17 @@ def render_with_size_guard(
     """
     info = None
     for attempt, quality in enumerate(QUALITY_LADDER, start=1):
-        if attempt > 1:
-            edit_status(
-                status_id,
-                f"🎬 Merender video {progress_label} (menggabungkan outro "
-                "3 detik, menurunkan kualitas agar dapat dikirim ke "
-                "Telegram)...",
-            )
         info = process_one_video(
             main_path,
             outro_path,
             output_path,
+            start_time,
             **quality,
         )
         size = Path(output_path).stat().st_size
         print(
-            f"[render] Percobaan {attempt}: CRF {quality['crf']} "
-            f"preset {quality['preset']} audio {quality['audio_bitrate']} "
+            f"[render] {Path(main_path).name} percobaan {attempt}: "
+            f"CRF {quality['crf']} preset {quality['preset']} "
             f"-> {size / (1024 * 1024):.2f} MB.",
             flush=True,
         )
@@ -686,7 +794,7 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     status_id = send_status(
-        "📥 Mengunduh bahan video utama & aset outro dari Google Drive..."
+        "📥 Memeriksa stok video utama & aset outro di Google Drive..."
     )
 
     if "drive.google.com" not in MAIN_URL:
@@ -700,42 +808,32 @@ def main():
             f"Drive. {SEND_OUTRO_LINK_HINT}"
         )
 
-    download_drive_folder(
+    main_videos = list_drive_videos(
         MAIN_URL, MAIN_DIR, "Video Utama (MAIN_URL)", hint=SEND_MAIN_LINK_HINT
     )
-    download_drive_folder(
-        OUTRO_URL, OUTRO_DIR, "Video Akhir/Outro (OUTRO_URL)",
-        hint=SEND_OUTRO_LINK_HINT,
-    )
-
-    main_videos = find_videos(MAIN_DIR)
     if not main_videos:
         fail_with_telegram(
             "Folder Video Utama tidak berisi video: tidak ditemukan file "
-            "video (.mp4/.mov/.mkv/.avi/.webm) setelah unduhan. "
+            "video (.mp4/.mov/.mkv/.avi/.webm) di folder tersebut. "
             f"{SEND_MAIN_LINK_HINT}"
         )
-    outro_videos = find_videos(OUTRO_DIR)
+    outro_videos = list_drive_videos(
+        OUTRO_URL, OUTRO_DIR, "Video Akhir/Outro (OUTRO_URL)",
+        hint=SEND_OUTRO_LINK_HINT,
+    )
     if not outro_videos:
         fail_with_telegram(
             "Folder Video Akhir (Outro) tidak berisi video: tidak "
-            "ditemukan file video (.mp4/.mov/.mkv/.avi/.webm) setelah "
-            f"unduhan. {SEND_OUTRO_LINK_HINT}"
+            "ditemukan file video (.mp4/.mov/.mkv/.avi/.webm) di folder "
+            f"tersebut. {SEND_OUTRO_LINK_HINT}"
         )
 
+    # Anti-duplikat: buang yang sudah terpakai, ambil count teratas.
     unused_videos = [
-        path
-        for path in main_videos
-        if file_id_for(path, MAIN_DIR) not in used_files
+        item for item in main_videos if item["rel_id"] not in used_files
     ]
-    selected_videos = unused_videos[:count]
-    total = len(selected_videos)
-
-    edit_status(
-        status_id,
-        f"🔍 Ditemukan {len(unused_videos)} stok video utama belum "
-        f"terpakai. Memulai proses {total} video...",
-    )
+    selected = unused_videos[:count]
+    total = len(selected)
 
     if total == 0:
         final_text = (
@@ -744,6 +842,7 @@ def main():
             "video baru ke folder tersebut atau ketik /resetstok di "
             "topik ini untuk mengulang stok."
         )
+        report_batch_done()
         if not edit_status(status_id, final_text):
             send_telegram_message(final_text)
         return
@@ -754,38 +853,100 @@ def main():
             f"dari {count} yang diminta. Memproses {total} video saja."
         )
 
+    # Rencanakan outro per video (anti-ulang berurutan, termasuk
+    # terhadap outro terakhir dari batch sebelumnya).
+    prev_outro_id = LAST_OUTRO_ID or None
+    prev_outro_start = parse_last_outro_start()
+    plans = []
+    for item in selected:
+        outro = pick_outro(outro_videos, prev_outro_id)
+        plans.append({"main": item, "outro": outro})
+        prev_outro_id = outro["rel_id"]
+
+    # Unduh hanya file terpilih (utama + outro yang benar-benar dipakai).
+    edit_status(
+        status_id,
+        f"🔍 Ditemukan {len(unused_videos)} stok video utama belum "
+        f"terpakai. Mengunduh {total} video terpilih...",
+    )
+    needed_outros = {plan["outro"]["rel_id"]: plan["outro"] for plan in plans}
+    try:
+        download_selected(selected + list(needed_outros.values()))
+    except RuntimeError as exc:
+        fail_with_telegram(str(exc))
+
+    # Tentukan titik potong outro (perlu durasi outro terunduh).
+    outro_durations = {}
+    prev_outro_id = LAST_OUTRO_ID or None
+    prev_outro_start = parse_last_outro_start()
+    for idx, plan in enumerate(plans, start=1):
+        outro = plan["outro"]
+        if outro["rel_id"] not in outro_durations:
+            outro_durations[outro["rel_id"]] = probe_duration(
+                outro["local_path"]
+            )
+        start = pick_outro_start(
+            outro_durations[outro["rel_id"]],
+            same_as_prev=(outro["rel_id"] == prev_outro_id),
+            prev_start=prev_outro_start,
+        )
+        plan["outro_start"] = start
+        plan["output_path"] = (
+            OUTPUT_DIR / f"{Path(plan['main']['rel_id']).stem}_stitched_{idx}.mp4"
+        )
+        prev_outro_id = outro["rel_id"]
+        prev_outro_start = start
+
+    # Render paralel, kirim berurutan agar urutan video terjaga.
+    edit_status(
+        status_id,
+        f"🎬 Merender {total} video (menggabungkan outro 3 detik)...",
+    )
+    render_results = {}
+    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
+        futures = {
+            pool.submit(
+                render_with_size_guard,
+                plan["main"]["local_path"],
+                plan["outro"]["local_path"],
+                plan["output_path"],
+                plan["outro_start"],
+            ): idx
+            for idx, plan in enumerate(plans)
+        }
+        for future in as_completed(futures):
+            idx = futures[future]
+            try:
+                render_results[idx] = future.result()
+            except Exception as exc:
+                render_results[idx] = exc
+
     newly_used = []
     failures = []
     sync_results = []
 
-    for idx, main_path in enumerate(selected_videos, start=1):
+    for idx, plan in enumerate(plans, start=1):
         progress_label = f"{idx}/{total}"
-        outro_path = random.choice(outro_videos)
-        output_path = OUTPUT_DIR / f"{main_path.stem}_stitched_{idx}.mp4"
-        print(
-            f"[render] {progress_label} {main_path.name} + outro "
-            f"{outro_path.name} -> {output_path.name}",
-            flush=True,
-        )
+        main_item = plan["main"]
+        result = render_results[idx - 1]
+        if isinstance(result, Exception):
+            failures.append((Path(main_item["rel_id"]).name, str(result)))
+            print(
+                f"[render] Gagal {progress_label} {main_item['rel_id']}: "
+                f"{result}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        info = result
+        output_path = plan["output_path"]
         try:
-            edit_status(
-                status_id,
-                f"🎬 Merender video {progress_label} (menggabungkan "
-                "outro 3 detik)...",
-            )
-            info = render_with_size_guard(
-                main_path,
-                outro_path,
-                output_path,
-                status_id=status_id,
-                progress_label=progress_label,
-            )
             dur_main = info["main_duration"]
             dur_out = probe_duration(output_path)
             print(
-                f"[render] Selesai {progress_label}: outro mulai "
-                f"{info['start_time']:.2f}s dari durasi "
-                f"{info['outro_duration']:.2f}s; durasi {dur_main:.1f}s "
+                f"[render] Selesai {progress_label}: outro "
+                f"{plan['outro']['rel_id']} mulai "
+                f"{info['start_time']:.2f}s; durasi {dur_main:.1f}s "
                 f"-> {dur_out:.1f}s.",
                 flush=True,
             )
@@ -798,18 +959,25 @@ def main():
                 caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
                 duration=dur_out,
             )
-            used_id = file_id_for(main_path, MAIN_DIR)
-            newly_used.append(used_id)
-            sync_results.append(report_used_files([used_id]))
+            newly_used.append(main_item["rel_id"])
+            sync_results.append(
+                report_used_files(
+                    [main_item["rel_id"]],
+                    outro_id=plan["outro"]["rel_id"],
+                    outro_start=plan["outro_start"],
+                )
+            )
         except SystemExit:
             raise
         except Exception as exc:
-            failures.append((main_path.name, str(exc)))
+            failures.append((Path(main_item["rel_id"]).name, str(exc)))
             print(
-                f"[render] Gagal {progress_label} {main_path.name}: {exc}",
+                f"[render] Gagal {progress_label} {main_item['rel_id']}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
+
+    report_batch_done()
 
     if not newly_used:
         fail_with_telegram(

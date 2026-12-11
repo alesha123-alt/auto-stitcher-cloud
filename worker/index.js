@@ -25,6 +25,12 @@
 //                       outro_url, used_files, awaiting_utama, awaiting_outro, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
+//   ALLOWED_CHAT_IDS    (opsional) daftar chat ID grup yang diizinkan,
+//                       dipisah koma, mis. "-1005707837092". Kosong =
+//                       semua grup diizinkan. Chat pribadi selalu
+//                       diizinkan; /id dikecualikan agar ID grup baru
+//                       bisa dilihat. Diatur di wrangler.toml [vars]
+//                       atau dashboard Cloudflare (Settings > Variables).
 //   MARK_USED_SECRET    secret endpoint POST /mark-used (sinkronisasi
 //                       used_files dari GitHub Actions; dikirim sebagai
 //                       header Authorization: Bearer <secret> atau
@@ -102,6 +108,21 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+// Daftar grup yang diizinkan memakai bot (var ALLOWED_CHAT_IDS,
+// dipisah koma). Kosong = semua grup diizinkan. Chat pribadi selalu
+// diizinkan; perintah /id dikecualikan agar ID grup baru bisa dilihat.
+function isChatAllowed(env, chat) {
+  const raw = String(env.ALLOWED_CHAT_IDS || "").trim();
+  if (!raw) return true;
+  const type = chat && chat.type;
+  if (type !== "group" && type !== "supergroup") return true;
+  const allowed = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return allowed.includes(String(chat.id));
+}
+
 function topicKey(chatId, threadId) {
   return `topic:${chatId}:${threadId || "general"}`;
 }
@@ -159,6 +180,11 @@ function defaultTopicState() {
     reminder: true,
     last_generated_date: null,
     today_count: 0,
+    // Outro terakhir yang dipakai render (untuk anti-ulang outro).
+    last_outro_id: null,
+    last_outro_start: null,
+    // Batas waktu render berjalan (epoch ms); 0 = tidak ada render.
+    rendering_until: 0,
   };
 }
 
@@ -184,6 +210,22 @@ function parseTopicState(raw) {
         }
         if (Number.isInteger(parsed.today_count) && parsed.today_count >= 0) {
           state.today_count = parsed.today_count;
+        }
+        if (typeof parsed.last_outro_id === "string") {
+          state.last_outro_id = parsed.last_outro_id;
+        }
+        if (
+          typeof parsed.last_outro_start === "number" &&
+          Number.isFinite(parsed.last_outro_start)
+        ) {
+          state.last_outro_start = parsed.last_outro_start;
+        }
+        if (
+          typeof parsed.rendering_until === "number" &&
+          Number.isFinite(parsed.rendering_until) &&
+          parsed.rendering_until > 0
+        ) {
+          state.rendering_until = parsed.rendering_until;
         }
         return state;
       }
@@ -389,6 +431,14 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
+      // Grup di luar daftar izin diabaikan diam-diam (kecuali /id).
+      if (
+        !(command && command.name === "id") &&
+        !isChatAllowed(env, msg.chat)
+      ) {
+        return new Response("OK", { status: 200 });
+      }
+
       if (command) {
         const name = command.name;
 
@@ -515,6 +565,9 @@ async function handleTelegramUpdate(request, env) {
               `📦 Stok terpakai: ${state.used_files.length} file`,
               `🗓️ Produksi terakhir: ${state.last_generated_date || "(belum pernah)"}`,
               `⏰ Pengingat harian: ${state.reminder === false ? "OFF" : "ON"}`,
+              ...(state.rendering_until > Date.now()
+                ? ["🎬 Render sedang berjalan untuk topik ini."]
+                : []),
               ...(state.awaiting_utama || state.awaiting_outro
                 ? [
                     `⏳ Menunggu link ${state.awaiting_utama ? "Video Utama" : "Video Akhir (Outro)"} — kirim link folder Drive berikutnya.`,
@@ -654,7 +707,19 @@ async function handleTelegramUpdate(request, env) {
           ? await readTopicState(env, chatId, threadId)
           : null;
 
+        const RENDERING_BUSY_TEXT =
+          "⏳ Render sebelumnya masih berjalan untuk topik ini. " +
+          "Tunggu sampai video selesai terkirim, lalu ketik buatkan video lagi.";
+
         const dispatchBatch = async (count) => {
+          // Penjaga antrean: satu render per topik pada satu waktu,
+          // agar dua dispatch tidak berebut stok yang sama.
+          if (countState.rendering_until > Date.now()) {
+            countState.awaiting_count = false;
+            await writeTopicState(env, key, countState);
+            await sendTelegramMessage(env, chatId, RENDERING_BUSY_TEXT, threadId);
+            return;
+          }
           const gh = githubConfig(env);
           if (!gh.owner || !gh.repo || !gh.pat) {
             countState.awaiting_count = true;
@@ -672,11 +737,15 @@ async function handleTelegramUpdate(request, env) {
           const previous = {
             last_generated_date: countState.last_generated_date,
             today_count: countState.today_count,
+            rendering_until: countState.rendering_until,
           };
           recordProduction(countState, count);
           countState.awaiting_count = false;
           countState.awaiting_utama = false;
           countState.awaiting_outro = false;
+          // Kunci render 25 menit (di atas timeout job 20 menit);
+          // dibersihkan Python lewat /mark-used batch_done.
+          countState.rendering_until = Date.now() + 25 * 60 * 1000;
           await writeTopicState(env, key, countState);
           const result = await dispatchRenderBatch(env, {
             chat_id: String(msg.chat.id),
@@ -688,6 +757,12 @@ async function handleTelegramUpdate(request, env) {
             used_files: countState.used_files,
             main_url: countState.main_url || "",
             outro_url: countState.outro_url || "",
+            last_outro_id: countState.last_outro_id || "",
+            last_outro_start:
+              countState.last_outro_start === null ||
+              countState.last_outro_start === undefined
+                ? ""
+                : String(countState.last_outro_start),
           });
           if (!result.ok) {
             console.error(
@@ -695,6 +770,7 @@ async function handleTelegramUpdate(request, env) {
             );
             countState.last_generated_date = previous.last_generated_date;
             countState.today_count = previous.today_count;
+            countState.rendering_until = previous.rendering_until;
             await writeTopicState(env, key, countState);
             await sendTelegramMessage(
               env,
@@ -746,6 +822,13 @@ async function handleTelegramUpdate(request, env) {
           }
           if (buatkan.count) {
             await dispatchBatch(buatkan.count);
+            return new Response("OK", { status: 200 });
+          }
+          // Tanpa jumlah valid: saat render berjalan, beri tahu sibuk
+          // alih-alih meminta jumlah. Jumlah tidak valid tetap
+          // mendapat peringatan jumlah seperti biasa.
+          if (!buatkan.invalid && countState.rendering_until > Date.now()) {
+            await sendTelegramMessage(env, chatId, RENDERING_BUSY_TEXT, threadId);
             return new Response("OK", { status: 200 });
           }
           countState.awaiting_count = true;
@@ -974,11 +1057,18 @@ async function handleMarkUsed(request, env) {
   }
   const topicKeyValue = body && body.topic_key;
   const newlyUsed = body && body.used_files;
+  const batchDone = body && body.batch_done === true;
   if (
     typeof topicKeyValue !== "string" ||
     !topicKeyValue.startsWith("topic:") ||
-    !Array.isArray(newlyUsed) ||
-    newlyUsed.some((item) => typeof item !== "string")
+    (newlyUsed !== undefined &&
+      (!Array.isArray(newlyUsed) ||
+        newlyUsed.some((item) => typeof item !== "string"))) ||
+    (newlyUsed === undefined && !batchDone) ||
+    (body.outro_id !== undefined && typeof body.outro_id !== "string") ||
+    (body.outro_start !== undefined &&
+      (typeof body.outro_start !== "number" ||
+        !Number.isFinite(body.outro_start)))
   ) {
     return jsonResponse(
       { ok: false, error: "topic_key/used_files tidak valid" },
@@ -986,8 +1076,19 @@ async function handleMarkUsed(request, env) {
     );
   }
   const state = parseTopicState(await env.OUTRO_STORE.get(topicKeyValue));
-  for (const fileId of newlyUsed) {
+  for (const fileId of newlyUsed || []) {
     if (!state.used_files.includes(fileId)) state.used_files.push(fileId);
+  }
+  // Catat outro terakhir agar render berikutnya menghindarinya.
+  if (typeof body.outro_id === "string" && body.outro_id) {
+    state.last_outro_id = body.outro_id;
+  }
+  if (typeof body.outro_start === "number") {
+    state.last_outro_start = body.outro_start;
+  }
+  // Batch selesai: buka kunci render topik ini.
+  if (batchDone) {
+    state.rendering_until = 0;
   }
   await writeTopicState(env, topicKeyValue, state);
   return jsonResponse({ ok: true, used_files: state.used_files });

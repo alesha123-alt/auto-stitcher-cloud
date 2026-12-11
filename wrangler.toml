@@ -33,6 +33,11 @@ GITHUB_REPO = "auto-stitcher-cloud"
 # Username bot tanpa @ (mis. "namabot"). Opsional: bila diisi, perintah
 # berakhiran @botlain di grup diabaikan; kosongkan untuk menerima semua.
 BOT_USERNAME = ""
+# Daftar chat ID grup yang diizinkan memakai bot, dipisah koma.
+# Grup di luar daftar diabaikan diam-diam (kecuali /id untuk melihat
+# ID grup baru); chat pribadi selalu diizinkan. Kosongkan untuk
+# mengizinkan semua grup. ID grup didapat dari perintah /id di grup.
+ALLOWED_CHAT_IDS = "-1005707837092"
 
 [[kv_namespaces]]
 binding = "OUTRO_STORE"
