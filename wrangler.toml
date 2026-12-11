@@ -15,9 +15,10 @@
 #     (nilai sama dengan secret MARK_USED_SECRET di GitHub Actions,
 #      untuk endpoint POST /mark-used)
 #
-# KV untuk state topik (binding OUTRO_STORE):
-#   npx wrangler kv namespace create OUTRO_STORE
-# lalu ganti TEMPEL_ID_KV_ANDA di bawah dengan id namespace hasilnya.
+# KV untuk state topik (binding OUTRO_STORE): namespace sudah dibuat
+# dan id-nya terisi di bawah (terverifikasi live 2026-12-12). Untuk
+# akun baru: npx wrangler kv namespace create OUTRO_STORE, lalu ganti
+# id di bawah dengan id namespace hasilnya.
 #
 # Workers Builds: root directory = root repo, deploy command =
 # `npx wrangler deploy`.
@@ -35,7 +36,7 @@ BOT_USERNAME = ""
 
 [[kv_namespaces]]
 binding = "OUTRO_STORE"
-id = "TEMPEL_ID_KV_ANDA"
+id = "02aa018e4fe246238e791a8b80414d82"
 
 # Pengingat produksi harian (cron UTC; WIB = UTC+7):
 # 0 22 UTC = 05.00 WIB, 0 5 UTC = 12.00 WIB, 0 12 UTC = 19.00 WIB.

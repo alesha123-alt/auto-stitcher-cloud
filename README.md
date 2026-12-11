@@ -81,11 +81,13 @@ Konfigurasi permanen Worker (binding KV `OUTRO_STORE`, vars
 (root directory = root repo, deploy command `npx wrangler deploy`)
 dan deploy manual memakai konfigurasi yang sama dan tidak tertimpa
 pengaturan dashboard. Secret tidak pernah ditulis di file itu.
-Buat KV namespace-nya, isi `id`-nya di `wrangler.toml` root, lalu deploy:
+KV namespace `OUTRO_STORE` sudah dibuat dan `id`-nya sudah terisi di
+`wrangler.toml` root (terverifikasi live 2026-12-12), jadi untuk
+akun ini tinggal deploy. Untuk akun baru, buat namespace-nya dan
+ganti `id` di `wrangler.toml` dengan id hasilnya:
 
 ```bash
 npx wrangler kv namespace create OUTRO_STORE
-# ganti TEMPEL_ID_KV_ANDA di wrangler.toml dengan id hasilnya
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_PAT
