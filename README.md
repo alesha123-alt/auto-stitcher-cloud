@@ -4,21 +4,22 @@ Sistem produksi video otomatis berbasis cloud:
 
 ```
 Telegram ──► Cloudflare Worker ──► GitHub Actions ──► Telegram
-(file video)      │                       │
-                  │                       ├─ unduh video utama (Bot API getFile)
+(buatkan video)   │                       │
+                  │                       ├─ unduh folder Video Utama (gdown)
                   │                       ├─ unduh folder outro Drive (gdown)
                   │                       ├─ ffmpeg: video utama + outro 3 detik
                   └─ repository_dispatch  └─ sendVideo hasil render
-Google Drive (outro) ─────────────────────┘
+Google Drive (utama + outro) ─────────────┘
 ```
 
-Setiap topik Telegram menyimpan link folder outro-nya sendiri di
-Cloudflare Workers KV. Kirim link folder Google Drive ke sebuah topik
-untuk menyimpannya, lalu kirim file video utama ke topik yang sama:
-sistem mengunduh video tersebut dari Telegram, mengambil satu klip outro
-acak dari folder topik itu, menggabungkannya dengan potongan acak tepat
-3 detik dari outro (dinormalisasi ke vertikal 1080×1920, 30 fps), lalu
-mengirim hasil render kembali ke topik yang sama.
+Setiap topik Telegram menyimpan folder Video Utama dan folder Video
+Akhir (Outro) Google Drive-nya sendiri di Cloudflare Workers KV.
+Atur kedua folder dengan `/utama` dan `/outro`, lalu ketik
+`buatkan video` dan balas dengan jumlah video (1–30): sistem mengambil
+video utama dari folder topik itu, menggabungkannya dengan potongan
+acak tepat 3 detik dari klip outro (dinormalisasi ke vertikal
+1080×1920, 30 fps), lalu mengirim hasil render kembali ke topik yang
+sama. File video yang dikirim langsung ke chat tidak diproses.
 
 ## Struktur repo
 
@@ -31,14 +32,16 @@ mengirim hasil render kembali ke topik yang sama.
 
 ## Persiapan
 
-### 1. Folder Google Drive (outro)
+### 1. Folder Google Drive (Video Utama & Outro)
 
-- Siapkan **folder outro** berisi klip outro berdurasi **lebih dari 3 detik**
+- Siapkan **folder Video Utama** berisi video utama dan **folder outro**
+  berisi klip outro berdurasi **lebih dari 3 detik**
   (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm` — subfolder ikut dicari).
-- Bagikan folder tersebut dengan akses **"Siapa saja yang memiliki link"**
-  agar `gdown` dapat mengunduhnya tanpa login.
-- Video utama **tidak** lewat Drive: video dikirim langsung sebagai file
-  video di Telegram (maks. **20 MB**, batas unduhan Bot API).
+- Bagikan kedua folder tersebut dengan akses **"Siapa saja yang memiliki
+  link"** agar `gdown` dapat mengunduhnya tanpa login.
+- File video yang dikirim langsung ke chat Telegram **tidak diproses**;
+  seluruh produksi berjalan dari kedua folder Drive lewat perintah
+  `buatkan video`.
 
 ### 2. Secrets GitHub
 
@@ -89,15 +92,17 @@ https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=<URL_WORKER>
 
 Alur per topik:
 
-1. **Simpan folder aset topik** — kirim pesan teks berisi link folder
-   Google Drive klip outro ke topik tersebut. Bot membalas
-   `✅ Link folder aset untuk topik ini berhasil disimpan! ...`.
-   Kirim link baru kapan pun untuk menggantinya; ketik `/cekfolder` untuk
-   melihat link yang tersimpan dan `/stok` untuk ringkasan status topik. Topik lain tidak terpengaruh.
-2. **Proses video** — kirim **file video** ke topik yang sama, sebagai
-   video biasa atau dokumen video. **Caption** pada video dipakai sebagai
-   **hook text** — judul yang ditempel hanya pada klip utama, bukan pada
-   outro. Tanpa caption, video diproses bersih tanpa teks.
+1. **Simpan folder topik** — ketik `/utama` lalu kirim link folder Video
+   Utama, dan `/outro` lalu kirim link folder Video Akhir (Outro). Bot
+   mengonfirmasi tiap folder tersimpan dan menunjukkan langkah
+   berikutnya; bila kedua folder lengkap, bot membalas
+   `✅ Folder lengkap! Ketik *buatkan video* untuk mulai memproduksi video.`
+   Kirim perintah yang sama kapan pun untuk mengganti folder; ketik
+   `/cekfolder` untuk melihat folder tersimpan dan `/stok` untuk
+   ringkasan status topik. Topik lain tidak terpengaruh.
+2. **Produksi video** — ketik `buatkan video` di topik yang sama, lalu
+   balas dengan jumlah video (bilangan bulat 1–30). Render tidak pernah
+   berjalan tanpa angka valid.
 
 Perintah bot (di grup boleh ditulis dengan akhiran `@username_bot`,
 mis. `/start@namabot`): `/start` panduan, `/utama` mengatur folder
@@ -141,15 +146,16 @@ jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram tidak
 macet.
 
 Bot membalas "⏳ Permintaan diterima! Sedang menyiapkan server untuk
-membuat 1 video...", lalu satu pesan status progres di topik yang sama
+membuat N video...", lalu satu pesan status progres di topik yang sama
 diperbarui langsung mengikuti tahapan proses (mengunduh bahan, jumlah
 stok klip outro ditemukan, merender, mengunggah, selesai) lengkap dengan
 status "mengirim video..." saat unggahan berlangsung. Hasil render
 dikirim balik ke topik yang sama dengan caption bukti durasi, mis.
 `Durasi: 12.0s -> 15.0s`. Bila topik belum menyimpan link dan secret
 default juga kosong, bot mengirim pesan error agar link folder dikirim
-ke topik itu terlebih dahulu. Pesan teks biasa tanpa link Drive/video
-diabaikan (kecuali `/start` untuk panduan).
+ke topik itu terlebih dahulu. Pesan teks biasa tanpa link Drive
+diabaikan (kecuali `/start` untuk panduan), dan file video yang
+dikirim langsung ke chat dibalas panduan singkat tanpa diproses.
 
 ## Perilaku render
 
@@ -168,7 +174,11 @@ diabaikan (kecuali `/start` untuk panduan).
   resolusi penuh. Bila hasil CRF 18 melebihi batas kirim Telegram 50 MB,
   render otomatis turun tangga kualitas (CRF 23, lalu CRF 28) sampai
   dapat dikirim.
-- Bila unduhan video utama gagal, ukurannya melebihi 20 MB, link outro
-  topik belum diatur, atau folder outro kosong/gagal diunduh, bot
-  mengirim pesan error yang jelas ke chat dan workflow berhenti dengan
-  status gagal.
+- Bila folder Video Utama/Outro topik belum diatur atau kosong/gagal
+  diunduh, bot mengirim pesan error yang jelas ke chat dan workflow
+  berhenti dengan status gagal.
+
+> Catatan: Worker kini hanya memakai alur folder Drive + `buatkan
+> video`. Konsumsi batch (`count`/`main_url`/`used_files`) di
+> `scripts/process_videos.py` adalah pembangunan berikutnya; sampai
+> itu selesai, dispatch batch belum menghasilkan render dari folder.

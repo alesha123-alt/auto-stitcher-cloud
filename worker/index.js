@@ -1,9 +1,12 @@
 // Auto-Stitcher Cloud — Cloudflare Worker
 // Menerima webhook Telegram:
-//   - Pesan teks berisi link folder Google Drive -> simpan sebagai folder
-//     aset (outro) milik topik tersebut di Workers KV (binding OUTRO_STORE).
-//   - Pesan video -> picu GitHub Actions lewat repository_dispatch
-//     (render_batch) dengan outro_drive_url milik topik tersebut.
+//   - Perintah /utama dan /outro serta pesan teks berisi link folder
+//     Google Drive -> simpan folder Video Utama/Outro milik topik
+//     tersebut di Workers KV (binding OUTRO_STORE).
+//   - Pesan "buatkan video" + jumlah valid (1-30) -> picu GitHub Actions
+//     lewat repository_dispatch (render_batch) dengan main_url dan
+//     outro_url milik topik tersebut. File video yang dikirim langsung
+//     ke chat tidak diproses.
 //
 // Environment variables / secrets yang dibutuhkan:
 //   TELEGRAM_BOT_TOKEN  token bot Telegram
@@ -15,9 +18,6 @@
 //                       outro_url, used_files, awaiting_field, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
-
-// Bot API hanya dapat mengunduh file hingga 20 MB untuk bot.
-const MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
 
 const DRIVE_LINK_REGEX = /(?:https?:\/\/)?drive\.google\.com\/[^\s]+/;
 
@@ -64,21 +64,6 @@ function extractDriveLinks(text) {
 
 function extractDriveLink(text) {
   return extractDriveLinks(text)[0] || null;
-}
-
-function extractVideo(msg) {
-  if (msg.video && msg.video.file_id) {
-    return { fileId: msg.video.file_id, fileSize: msg.video.file_size };
-  }
-  if (
-    msg.document &&
-    msg.document.file_id &&
-    typeof msg.document.mime_type === "string" &&
-    msg.document.mime_type.startsWith("video/")
-  ) {
-    return { fileId: msg.document.file_id, fileSize: msg.document.file_size };
-  }
-  return null;
 }
 
 const KV_MISSING_WARNING =
@@ -192,6 +177,18 @@ const COUNT_WARNING =
   "⚠️ Jumlah video belum valid. Balas dengan angka antara 1 sampai 30 " +
   "(contoh: 6), atau ketik /batal untuk membatalkan.";
 
+function nextStepAfterMain(state) {
+  return state.outro_url
+    ? "✅ Folder lengkap! Ketik *buatkan video* untuk mulai memproduksi video."
+    : "🎬 Selanjutnya, kirim perintah /outro untuk menyetel folder Google Drive video akhir (outro).";
+}
+
+function nextStepAfterOutro(state) {
+  return state.main_url
+    ? "✅ Folder lengkap! Ketik *buatkan video* untuk mulai memproduksi video."
+    : "📂 Selanjutnya, kirim perintah /utama untuk menyetel folder Google Drive video utama.";
+}
+
 function parseVideoCount(text) {
   const match = (text || "").trim().match(/^(\d{1,3})(?:\s*video)?$/i);
   if (!match) return null;
@@ -267,13 +264,12 @@ const USAGE_TEXT = [
   "    ringkasan status stok topik ini.",
   "",
   "2️⃣ Ketik 'buatkan video' lalu balas dengan jumlah video (1-30)",
-  "    untuk render batch dari folder topik ini, atau kirim file video",
-  "    utama langsung ke topik ini untuk render satu video.",
+  "    untuk mulai produksi dari folder topik ini.",
   "    Tulis caption pada video bila ingin memakai teks hook;",
   "    tanpa caption, video diproses bersih tanpa teks. Selama render,",
   "    pesan status progres akan diperbarui langsung di topik ini.",
   "",
-  "Catatan: ukuran video maks. 20 MB (batas unduhan Bot API),",
+  "Catatan: file video yang dikirim langsung ke chat tidak diproses;",
   "klip outro sebaiknya berdurasi lebih dari 3 detik, dan folder Drive",
   "dibagikan dengan akses 'siapa saja yang memiliki link'.",
   "Hasil render (video utama + outro 3 detik) dikirim balik ke topik ini.",
@@ -378,6 +374,7 @@ async function handleTelegramUpdate(request, env) {
                 `📂 Video Utama: ${state.main_url}`,
                 `🎬 Video Akhir (Outro): ${state.outro_url}`,
                 "📦 Stok direset (used_files dikosongkan).",
+                nextStepAfterOutro(state),
               ].join("\n"),
               threadId
             );
@@ -398,12 +395,12 @@ async function handleTelegramUpdate(request, env) {
                     "✅ Folder Video Utama berhasil disimpan dan stok direset.",
                     `📂 Video Utama: ${state.main_url}`,
                     "📦 Stok terpakai: 0 (used_files dikosongkan).",
-                    "Ketik /cekfolder untuk melihat folder tersimpan.",
+                    nextStepAfterMain(state),
                   ].join("\n")
                 : [
                     "✅ Folder Video Akhir (Outro) berhasil disimpan.",
                     `🎬 Video Akhir (Outro): ${state.outro_url}`,
-                    "Ketik /cekfolder untuk melihat folder tersimpan.",
+                    nextStepAfterOutro(state),
                   ].join("\n"),
               threadId
             );
@@ -445,7 +442,7 @@ async function handleTelegramUpdate(request, env) {
                   ]
                 : []),
               "",
-              "Ketik /utama atau /outro untuk mengatur folder, atau kirim video untuk mulai render.",
+              "Ketik /utama atau /outro untuk mengatur folder, atau ketik buatkan video untuk mulai produksi.",
             ].join("\n"),
             threadId
           );
@@ -467,9 +464,9 @@ async function handleTelegramUpdate(request, env) {
               `📦 Stok terpakai: ${state.used_files.length} file`,
               `🎬 Folder Video Akhir (Outro): ${state.outro_url || "belum diatur (ketik /outro)"}`,
               "🎞️ Jumlah klip outro: dihitung dan dilaporkan pada pesan progres saat render berjalan.",
-              state.outro_url
-                ? "✅ Siap render: kirim file video ke topik ini."
-                : "⚠️ Atur folder outro terlebih dahulu dengan /outro.",
+              state.main_url && state.outro_url
+                ? "✅ Folder lengkap! Ketik *buatkan video* untuk mulai memproduksi video."
+                : "⚠️ Lengkapi folder Video Utama (/utama) dan Outro (/outro) terlebih dahulu.",
             ].join("\n"),
             threadId
           );
@@ -558,11 +555,25 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
-      const video = extractVideo(msg);
+      const isVideoMessage =
+        Boolean(msg.video) ||
+        (msg.document &&
+          typeof msg.document.mime_type === "string" &&
+          msg.document.mime_type.startsWith("video/"));
+      if (isVideoMessage) {
+        await sendTelegramMessage(
+          env,
+          chatId,
+          "ℹ️ File video langsung tidak diproses. Atur folder dengan " +
+            "/utama dan /outro, lalu ketik buatkan video untuk mulai produksi.",
+          threadId
+        );
+        return new Response("OK", { status: 200 });
+      }
 
-      // Pesan bukan video yang mengandung link Drive -> simpan folder
-      // topik ini mengikuti state awaiting / aturan 2 link / cara lama.
-      if (!video) {
+      // Pesan teks: perintah buatkan video / jumlah video / link Drive
+      // mengikuti state awaiting_count, awaiting_field, dan aturan 2 link.
+      {
         const buatkan = parseBuatkanVideo(text);
         const countState = env.OUTRO_STORE
           ? await readTopicState(env, chatId, threadId)
@@ -719,7 +730,7 @@ async function handleTelegramUpdate(request, env) {
               `📂 Video Utama: ${state.main_url}`,
               `🎬 Video Akhir (Outro): ${state.outro_url}`,
               "📦 Stok direset (used_files dikosongkan).",
-              "Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+              nextStepAfterOutro(state),
             ].join("\n"),
             threadId
           );
@@ -738,7 +749,7 @@ async function handleTelegramUpdate(request, env) {
               "✅ Folder Video Utama berhasil disimpan dan stok direset.",
               `📂 Video Utama: ${state.main_url}`,
               "📦 Stok terpakai: 0 (used_files dikosongkan).",
-              "Ketik /outro untuk mengatur folder Video Akhir, atau /cekfolder untuk melihat folder tersimpan.",
+              nextStepAfterMain(state),
             ].join("\n"),
             threadId
           );
@@ -755,7 +766,7 @@ async function handleTelegramUpdate(request, env) {
             [
               "✅ Folder Video Akhir (Outro) berhasil disimpan.",
               `🎬 Video Akhir (Outro): ${state.outro_url}`,
-              "Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+              nextStepAfterOutro(state),
             ].join("\n"),
             threadId
           );
@@ -770,12 +781,12 @@ async function handleTelegramUpdate(request, env) {
           env,
           chatId,
           [
-            "✅ Link folder aset untuk topik ini berhasil disimpan! Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+            "✅ Folder Video Akhir (Outro) berhasil disimpan.",
+            `🎬 Folder outro: ${state.outro_url}`,
+            nextStepAfterOutro(state),
             "",
             "📁 Ringkasan status topik ini",
             `📂 Folder Video Utama: ${state.main_url || "(belum diatur)"}`,
-            `🎬 Folder outro: ${state.outro_url}`,
-            "✅ Status: siap render.",
             "ℹ️ Ketik /cekfolder untuk melihat folder tersimpan, /stok untuk status stok, atau /utama dan /outro untuk mengatur folder.",
           ].join("\n"),
           threadId
@@ -783,90 +794,6 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
-      // Pesan video -> proses render dengan folder aset topik ini.
-      const fileId = video.fileId;
-      const hookText = (msg.caption || "").trim();
-
-      if (
-        typeof video.fileSize === "number" &&
-        video.fileSize > MAX_TELEGRAM_FILE_BYTES
-      ) {
-        const sizeMb = (video.fileSize / (1024 * 1024)).toFixed(1);
-        await sendTelegramMessage(
-          env,
-          chatId,
-          `❌ Video terlalu besar (${sizeMb} MB). Bot API hanya dapat ` +
-            `mengunduh file maks. 20 MB. Kompres atau potong videonya ` +
-            `lalu kirim ulang.`,
-          threadId
-        );
-        return new Response("OK", { status: 200 });
-      }
-
-      if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_PAT) {
-        await sendTelegramMessage(
-          env,
-          chatId,
-          "❌ Auto-Stitcher: konfigurasi Worker belum lengkap " +
-            "(GITHUB_OWNER/GITHUB_REPO/GITHUB_PAT). Hubungi admin bot.",
-          threadId
-        );
-        return new Response("OK", { status: 200 });
-      }
-
-      const topicState = await readTopicState(env, chatId, threadId);
-      const savedOutroUrl = topicState.outro_url;
-
-      const dispatchResult = await dispatchRenderBatch(env, {
-        chat_id: String(msg.chat.id),
-        thread_id: msg.message_thread_id
-          ? String(msg.message_thread_id)
-          : "",
-        file_id: fileId,
-        hook_text: hookText,
-        outro_drive_url: savedOutroUrl || "",
-        main_url: topicState.main_url || "",
-      });
-
-      if (!dispatchResult.ok) {
-        console.error(
-          `GitHub dispatch gagal: HTTP ${dispatchResult.status} ${dispatchResult.detail}`
-        );
-        await sendTelegramMessage(
-          env,
-          chatId,
-          `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
-            `(HTTP ${dispatchResult.status}). Coba lagi nanti atau ` +
-            `periksa konfigurasi bot.`,
-          threadId
-        );
-        return new Response("OK", { status: 200 });
-      }
-
-      if (env.OUTRO_STORE) {
-        recordProduction(topicState, 1);
-        await writeTopicState(env, key, topicState);
-      }
-
-      const hookNote = hookText
-        ? `dengan teks hook: "${hookText.slice(0, 80)}"`
-        : "tanpa teks hook";
-      const outroNote = !env.OUTRO_STORE
-        ? "Binding KV OUTRO_STORE belum terpasang, memakai folder default bila tersedia."
-        : savedOutroUrl
-          ? "Memakai folder aset topik ini."
-          : "Topik ini belum menyimpan folder aset, memakai folder default bila tersedia.";
-      await sendTelegramMessage(
-        env,
-        chatId,
-        [
-          "⏳ Permintaan diterima! Sedang menyiapkan server untuk membuat 1 video...",
-          `🎬 Video diproses ${hookNote}. ${outroNote}`,
-          "📡 Pantau pesan status progres berikutnya di topik ini.",
-        ].join("\n"),
-        threadId
-      );
-      return new Response("OK", { status: 200 });
     } catch (err) {
       console.error("Worker error:", err);
       if (chatId) {
