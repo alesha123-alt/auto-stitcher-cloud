@@ -91,16 +91,19 @@ Alur per topik:
 1. **Simpan folder aset topik** — kirim pesan teks berisi link folder
    Google Drive klip outro ke topik tersebut. Bot membalas
    `✅ Link folder aset untuk topik ini berhasil disimpan! ...`.
-   Kirim link baru kapan pun untuk menggantinya; ketik `/outro` untuk
-   melihat link yang tersimpan. Topik lain tidak terpengaruh.
+   Kirim link baru kapan pun untuk menggantinya; ketik `/cekfolder` untuk
+   melihat link yang tersimpan dan `/stok` untuk ringkasan status topik. Topik lain tidak terpengaruh.
 2. **Proses video** — kirim **file video** ke topik yang sama, sebagai
    video biasa atau dokumen video. **Caption** pada video dipakai sebagai
    **hook text** — judul yang ditempel hanya pada klip utama, bukan pada
    outro. Tanpa caption, video diproses bersih tanpa teks.
 
-Bot membalas bahwa video sedang diproses (dengan/tanpa teks hook, dan
-memakai folder topik atau folder default), lalu hasil render dikirim
-balik ke topik yang sama dengan caption bukti durasi, mis.
+Bot membalas "⏳ Permintaan diterima! Sedang menyiapkan server untuk
+membuat 1 video...", lalu satu pesan status progres di topik yang sama
+diperbarui langsung mengikuti tahapan proses (mengunduh bahan, jumlah
+stok klip outro ditemukan, merender, mengunggah, selesai) lengkap dengan
+status "mengirim video..." saat unggahan berlangsung. Hasil render
+dikirim balik ke topik yang sama dengan caption bukti durasi, mis.
 `Durasi: 12.0s -> 15.0s`. Bila topik belum menyimpan link dan secret
 default juga kosong, bot mengirim pesan error agar link folder dikirim
 ke topik itu terlebih dahulu. Pesan teks biasa tanpa link Drive/video

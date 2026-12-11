@@ -79,11 +79,13 @@ const USAGE_TEXT = [
   "",
   "1️⃣ Kirim link folder Google Drive berisi klip outro ke topik ini",
   "    untuk menyimpan folder aset topik ini. Kirim link baru kapan pun",
-  "    untuk menggantinya. Ketik /outro untuk melihat link tersimpan.",
+  "    untuk menggantinya. Ketik /cekfolder untuk melihat link tersimpan",
+  "    dan /stok untuk ringkasan status topik ini.",
   "",
   "2️⃣ Kirim file video utama ke topik ini untuk memproses render.",
   "    Tulis caption pada video bila ingin memakai teks hook;",
-  "    tanpa caption, video diproses bersih tanpa teks.",
+  "    tanpa caption, video diproses bersih tanpa teks. Selama render,",
+  "    pesan status progres akan diperbarui langsung di topik ini.",
   "",
   "Catatan: ukuran video maks. 20 MB (batas unduhan Bot API),",
   "klip outro sebaiknya berdurasi lebih dari 3 detik, dan folder Drive",
@@ -125,14 +127,49 @@ export default {
         return new Response("OK", { status: 200 });
       }
 
-      if (/^\/outro\b/.test(text.trim())) {
+      if (/^\/(cekfolder|outro)\b/.test(text.trim())) {
         const saved = await kvGetOutro(env, key);
         await sendTelegramMessage(
           env,
           chatId,
           saved
-            ? `📁 Folder aset topik ini:\n${saved}\n\nKirim link folder Drive baru untuk menggantinya.`
-            : "📁 Topik ini belum menyimpan folder aset. Kirim link folder Google Drive berisi klip outro ke topik ini untuk menyimpannya.",
+            ? [
+                "📁 Status folder aset topik ini",
+                `🔗 Link tersimpan: ${saved}`,
+                "✅ Status: tersimpan dan siap dipakai render.",
+                "",
+                "Kirim link folder Drive baru untuk menggantinya, atau kirim video untuk mulai render.",
+              ].join("\n")
+            : [
+                "📁 Status folder aset topik ini",
+                "🔗 Link tersimpan: (belum ada)",
+                "⚠️ Status: belum diatur.",
+                "",
+                "Kirim link folder Google Drive berisi klip outro ke topik ini untuk menyimpannya.",
+              ].join("\n"),
+          threadId
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      if (/^\/stok\b/.test(text.trim())) {
+        const saved = await kvGetOutro(env, key);
+        await sendTelegramMessage(
+          env,
+          chatId,
+          saved
+            ? [
+                "📦 Status stok topik ini",
+                `📁 Folder outro: tersimpan (${saved})`,
+                "🎞️ Jumlah klip outro: dihitung dan dilaporkan pada pesan progres saat render berjalan.",
+                "✅ Siap render: kirim file video ke topik ini.",
+              ].join("\n")
+            : [
+                "📦 Status stok topik ini",
+                "📁 Folder outro: belum tersimpan.",
+                "🎞️ Jumlah klip outro: belum dapat dihitung.",
+                "⚠️ Kirim link folder Google Drive berisi klip outro ke topik ini terlebih dahulu.",
+              ].join("\n"),
           threadId
         );
         return new Response("OK", { status: 200 });
@@ -163,7 +200,14 @@ export default {
         await sendTelegramMessage(
           env,
           chatId,
-          "✅ Link folder aset untuk topik ini berhasil disimpan! Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+          [
+            "✅ Link folder aset untuk topik ini berhasil disimpan! Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+            "",
+            "📁 Ringkasan status topik ini",
+            `🔗 Folder outro: ${driveUrl}`,
+            "✅ Status: siap render.",
+            "ℹ️ Ketik /cekfolder untuk melihat link tersimpan, /stok untuk status stok, atau kirim link baru untuk mengganti folder.",
+          ].join("\n"),
           threadId
         );
         return new Response("OK", { status: 200 });
@@ -252,7 +296,11 @@ export default {
       await sendTelegramMessage(
         env,
         chatId,
-        `⏳ Video diterima, sedang diproses ${hookNote}. ${outroNote}`,
+        [
+          "⏳ Permintaan diterima! Sedang menyiapkan server untuk membuat 1 video...",
+          `🎬 Video diproses ${hookNote}. ${outroNote}`,
+          "📡 Pantau pesan status progres berikutnya di topik ini.",
+        ].join("\n"),
         threadId
       );
       return new Response("OK", { status: 200 });

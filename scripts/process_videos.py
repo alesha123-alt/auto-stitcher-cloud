@@ -98,6 +98,94 @@ def telegram_payload(extra=None):
     return payload
 
 
+# message_id pesan status progres yang sedang aktif (diisi send_status).
+STATUS_MESSAGE_ID = None
+
+
+def send_status(text):
+    """
+    Kirim pesan status progres ke Telegram dan kembalikan message_id-nya.
+
+    Mengembalikan int message_id bila berhasil, atau None bila gagal
+    (token/chat kosong, HTTP error, respons tidak valid, dsb.) agar
+    pemanggil dapat melanjutkan render tanpa pesan status.
+    """
+    global STATUS_MESSAGE_ID
+    if not TELEGRAM_BOT_TOKEN or not CHAT_ID:
+        print(f"[status] (tidak terkirim, token/chat kosong) {text}", flush=True)
+        return None
+    try:
+        response = requests.post(
+            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            data=telegram_payload({"text": text}),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            print(
+                f"[status] sendMessage gagal: HTTP {response.status_code} "
+                f"{response.text[:300]}",
+                flush=True,
+            )
+            return None
+        message_id = (response.json().get("result") or {}).get("message_id")
+        STATUS_MESSAGE_ID = int(message_id) if message_id is not None else None
+        return STATUS_MESSAGE_ID
+    except Exception as exc:  # status tidak boleh menghentikan render
+        print(f"[status] sendMessage error: {exc}", flush=True)
+        return None
+
+
+def edit_status(message_id, text):
+    """
+    Perbarui isi pesan status via editMessageText.
+
+    Aman dipanggil dengan message_id None/gagal: fungsi ini tidak pernah
+    melempar exception (rate-limit, teks sama, pesan terhapus, dsb. hanya
+    dicatat), dan mengembalikan True/False.
+    """
+    if not message_id:
+        return False
+    if not TELEGRAM_BOT_TOKEN or not CHAT_ID:
+        return False
+    try:
+        response = requests.post(
+            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
+            data={
+                "chat_id": CHAT_ID,
+                "message_id": message_id,
+                "text": text,
+            },
+            timeout=30,
+        )
+        if response.status_code != 200:
+            print(
+                f"[status] editMessageText gagal: HTTP {response.status_code} "
+                f"{response.text[:300]}",
+                flush=True,
+            )
+            return False
+        return True
+    except Exception as exc:  # status tidak boleh menghentikan render
+        print(f"[status] editMessageText error: {exc}", flush=True)
+        return False
+
+
+def send_uploading_action():
+    """Tampilkan status 'mengirim video...' di header Telegram."""
+    if not TELEGRAM_BOT_TOKEN or not CHAT_ID:
+        return False
+    try:
+        response = requests.post(
+            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendChatAction",
+            data=telegram_payload({"action": "upload_video"}),
+            timeout=30,
+        )
+        return response.status_code == 200
+    except Exception as exc:  # status tidak boleh menghentikan render
+        print(f"[status] sendChatAction error: {exc}", flush=True)
+        return False
+
+
 def send_telegram_message(text):
     """Kirim pesan teks ke Telegram. Kegagalan hanya dicatat, tidak fatal."""
     if not TELEGRAM_BOT_TOKEN or not CHAT_ID:
@@ -151,9 +239,17 @@ def send_telegram_video(video_path, caption=None, duration=None):
 
 
 def fail_with_telegram(message):
-    """Kirim pesan error ke Telegram lalu keluar dengan kode 1."""
+    """
+    Laporkan error ke Telegram lalu keluar dengan kode 1.
+
+    Bila pesan status progres aktif, pesan itu diubah menjadi status
+    error agar tidak tertinggal dalam keadaan "sedang memproses";
+    bila edit gagal, kirim pesan error baru sebagai cadangan.
+    """
     print(f"[error] {message}", file=sys.stderr, flush=True)
-    send_telegram_message(f"❌ Auto-Stitcher gagal:\n{message}")
+    error_text = f"❌ Auto-Stitcher gagal:\n{message}"
+    if not edit_status(STATUS_MESSAGE_ID, error_text):
+        send_telegram_message(error_text)
     sys.exit(1)
 
 
@@ -557,7 +653,9 @@ def process_one_video(
     }
 
 
-def render_with_size_guard(main_path, outro_path, output_path, hook_text=""):
+def render_with_size_guard(
+    main_path, outro_path, output_path, hook_text="", status_id=None
+):
     """
     Render dengan kualitas tertinggi (CRF 18), turun tangga kualitas
     hanya bila hasil melebihi batas kirim Telegram 50 MB.
@@ -567,6 +665,12 @@ def render_with_size_guard(main_path, outro_path, output_path, hook_text=""):
     """
     info = None
     for attempt, quality in enumerate(QUALITY_LADDER, start=1):
+        if attempt > 1:
+            edit_status(
+                status_id,
+                "🎬 Merender video 1/1 (menggabungkan outro 3 detik, "
+                "menurunkan kualitas agar dapat dikirim ke Telegram)...",
+            )
         info = process_one_video(
             main_path,
             outro_path,
@@ -623,6 +727,10 @@ def main():
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    status_id = send_status(
+        "📥 Mengunduh video utama dari Telegram & aset outro dari Google Drive..."
+    )
+
     # Video utama: langsung dari Telegram Bot API (maks. 20 MB).
     download_main_video_from_telegram()
 
@@ -646,6 +754,12 @@ def main():
             f"{SEND_OUTRO_LINK_HINT}"
         )
 
+    edit_status(
+        status_id,
+        f"🔍 Ditemukan {len(outro_videos)} stok klip outro siap pakai. "
+        "Memulai proses 1 video...",
+    )
+
     outro_path = random.choice(outro_videos)
     output_path = OUTPUT_DIR / f"{MAIN_VIDEO_PATH.stem}_stitched.mp4"
     print(
@@ -656,8 +770,16 @@ def main():
     )
 
     try:
+        edit_status(
+            status_id,
+            "🎬 Merender video 1/1 (menggabungkan outro 3 detik)...",
+        )
         info = render_with_size_guard(
-            MAIN_VIDEO_PATH, outro_path, output_path, hook_text=HOOK_TEXT
+            MAIN_VIDEO_PATH,
+            outro_path,
+            output_path,
+            hook_text=HOOK_TEXT,
+            status_id=status_id,
         )
         dur_main = info["main_duration"]
         dur_out = probe_duration(output_path)
@@ -667,11 +789,20 @@ def main():
             f"durasi {dur_main:.1f}s -> {dur_out:.1f}s.",
             flush=True,
         )
+        send_uploading_action()
+        edit_status(status_id, "📤 Mengunggah video 1/1 ke Telegram...")
         send_telegram_video(
             output_path,
             caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
             duration=dur_out,
         )
+        final_text = (
+            "✅ Selesai! 1 video berhasil dibuat.\n"
+            f"📦 Sisa stok klip outro di folder topik ini: "
+            f"{len(outro_videos)} video (dapat dipakai ulang)."
+        )
+        if not edit_status(status_id, final_text):
+            send_telegram_message(final_text)
     except SystemExit:
         raise
     except Exception as exc:
