@@ -15,6 +15,9 @@ compatibility_date = "2024-11-01"
 [vars]
 GITHUB_OWNER = "alesha123-alt"
 GITHUB_REPO = "auto-stitcher-cloud"
+# Username bot tanpa @ (mis. "namabot"). Opsional: bila diisi, perintah
+# berakhiran @botlain di grup diabaikan; kosongkan untuk menerima semua.
+BOT_USERNAME = ""
 
 [[kv_namespaces]]
 binding = "OUTRO_STORE"

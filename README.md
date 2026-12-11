@@ -63,6 +63,7 @@ Worker membutuhkan variabel/secrets berikut:
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | secret | Token bot Telegram |
 | `GITHUB_OWNER` | var | `alesha123-alt` |
+| `BOT_USERNAME` | (Opsional) Username bot tanpa `@`; bila diisi, perintah `@botlain` di grup diabaikan |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
 | `OUTRO_STORE` | KV binding | KV namespace penyimpan link folder outro per topik, key `chat_id:thread_id` (`general` untuk chat tanpa topik) |
@@ -97,6 +98,16 @@ Alur per topik:
    video biasa atau dokumen video. **Caption** pada video dipakai sebagai
    **hook text** — judul yang ditempel hanya pada klip utama, bukan pada
    outro. Tanpa caption, video diproses bersih tanpa teks.
+
+Perintah bot (di grup boleh ditulis dengan akhiran `@username_bot`,
+mis. `/start@namabot`): `/start` panduan, `/utama` cara mengirim video
+utama, `/cekfolder` (alias `/outro`) link folder tersimpan, `/stok`
+status stok topik, `/resetstok` menghapus link folder tersimpan topik,
+`/id` menampilkan chat ID dan thread ID. Bila binding KV `OUTRO_STORE`
+belum terpasang, perintah tanpa KV (`/start`, `/utama`, `/id`) tetap
+dibalas normal, sedangkan perintah yang membutuhkan KV membalas
+peringatan jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram
+tidak macet.
 
 Bot membalas "⏳ Permintaan diterima! Sedang menyiapkan server untuk
 membuat 1 video...", lalu satu pesan status progres di topik yang sama
