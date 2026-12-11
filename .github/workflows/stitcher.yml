@@ -25,7 +25,7 @@ jobs:
       - name: Render dan kirim video ke Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          OUTRO_DRIVE_URL: ${{ secrets.OUTRO_DRIVE_URL }}
+          OUTRO_DRIVE_URL: ${{ github.event.client_payload.outro_drive_url || secrets.OUTRO_DRIVE_URL }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
           FILE_ID: ${{ github.event.client_payload.file_id }}
@@ -33,4 +33,5 @@ jobs:
         run: |
           echo "::add-mask::$CHAT_ID"
           echo "::add-mask::$FILE_ID"
+          if [ -n "$OUTRO_DRIVE_URL" ]; then echo "::add-mask::$OUTRO_DRIVE_URL"; fi
           python scripts/process_videos.py

@@ -12,11 +12,13 @@ Telegram ──► Cloudflare Worker ──► GitHub Actions ──► Telegram
 Google Drive (outro) ─────────────────────┘
 ```
 
-Kirim file video utama langsung ke bot Telegram. Sistem mengunduh video
-tersebut dari Telegram, mengambil satu klip outro acak dari folder Google
-Drive, menggabungkannya dengan potongan acak tepat 3 detik dari outro
-(dinormalisasi ke vertikal 1080×1920, 30 fps), lalu mengirim hasil render
-kembali ke chat yang sama.
+Setiap topik Telegram menyimpan link folder outro-nya sendiri di
+Cloudflare Workers KV. Kirim link folder Google Drive ke sebuah topik
+untuk menyimpannya, lalu kirim file video utama ke topik yang sama:
+sistem mengunduh video tersebut dari Telegram, mengambil satu klip outro
+acak dari folder topik itu, menggabungkannya dengan potongan acak tepat
+3 detik dari outro (dinormalisasi ke vertikal 1080×1920, 30 fps), lalu
+mengirim hasil render kembali ke topik yang sama.
 
 ## Struktur repo
 
@@ -46,11 +48,12 @@ tambahkan:
 | Secret | Isi |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Token bot Telegram (dari @BotFather) |
-| `OUTRO_DRIVE_URL` | Link folder Google Drive berisi klip outro |
+| `OUTRO_DRIVE_URL` | (Opsional) Link folder outro default, dipakai hanya bila topik belum menyimpan link sendiri |
 
-Data per-video (`chat_id`, `thread_id`, `file_id`, `hook_text`) dikirim
-lewat `client_payload` dari Worker, bukan dari secrets. `file_id` dan chat
-ID di-mask di log workflow agar tidak tampil di log publik.
+Data per-video (`chat_id`, `thread_id`, `file_id`, `hook_text`,
+`outro_drive_url`) dikirim lewat `client_payload` dari Worker, bukan dari
+secrets. `file_id`, chat ID, dan link outro di-mask di log workflow agar
+tidak tampil di log publik.
 
 ### 3. Cloudflare Worker
 
@@ -62,11 +65,14 @@ Worker membutuhkan variabel/secrets berikut:
 | `GITHUB_OWNER` | var | `alesha123-alt` |
 | `GITHUB_REPO` | var | `auto-stitcher-cloud` |
 | `GITHUB_PAT` | secret | Personal Access Token GitHub yang berizin memicu `repository_dispatch` pada repo ini (classic PAT scope `repo`, atau fine-grained PAT dengan akses Contents read/write pada repo ini) |
+| `OUTRO_STORE` | KV binding | KV namespace penyimpan link folder outro per topik, key `chat_id:thread_id` (`general` untuk chat tanpa topik) |
 
-Deploy dengan Wrangler:
+Buat KV namespace-nya, isi `id`-nya di `worker/wrangler.toml`, lalu deploy:
 
 ```bash
 cd worker
+npx wrangler kv namespace create OUTRO_STORE
+# ganti REPLACE_WITH_KV_NAMESPACE_ID di wrangler.toml dengan id hasilnya
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put GITHUB_PAT
 npx wrangler deploy
@@ -80,16 +86,24 @@ https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=<URL_WORKER>
 
 ## Cara memakai
 
-Kirim **file video** ke bot (chat pribadi atau grup/topik forum), sebagai
-video biasa atau dokumen video. **Caption** pada video dipakai sebagai
-**hook text** — judul yang ditempel hanya pada klip utama, bukan pada
-outro. Tanpa caption, video diproses bersih tanpa teks.
+Alur per topik:
 
-Contoh: lampirkan video, isi caption `Judul Hook Video Kamu`, kirim.
+1. **Simpan folder aset topik** — kirim pesan teks berisi link folder
+   Google Drive klip outro ke topik tersebut. Bot membalas
+   `✅ Link folder aset untuk topik ini berhasil disimpan! ...`.
+   Kirim link baru kapan pun untuk menggantinya; ketik `/outro` untuk
+   melihat link yang tersimpan. Topik lain tidak terpengaruh.
+2. **Proses video** — kirim **file video** ke topik yang sama, sebagai
+   video biasa atau dokumen video. **Caption** pada video dipakai sebagai
+   **hook text** — judul yang ditempel hanya pada klip utama, bukan pada
+   outro. Tanpa caption, video diproses bersih tanpa teks.
 
-Bot membalas bahwa video sedang diproses (dengan atau tanpa teks hook),
-lalu hasil render dikirim balik ke chat/topik yang sama dengan caption
-bukti durasi, mis. `Durasi: 12.0s -> 15.0s`. Pesan teks biasa tanpa video
+Bot membalas bahwa video sedang diproses (dengan/tanpa teks hook, dan
+memakai folder topik atau folder default), lalu hasil render dikirim
+balik ke topik yang sama dengan caption bukti durasi, mis.
+`Durasi: 12.0s -> 15.0s`. Bila topik belum menyimpan link dan secret
+default juga kosong, bot mengirim pesan error agar link folder dikirim
+ke topik itu terlebih dahulu. Pesan teks biasa tanpa link Drive/video
 diabaikan (kecuali `/start` untuk panduan).
 
 ## Perilaku render
@@ -109,6 +123,7 @@ diabaikan (kecuali `/start` untuk panduan).
   resolusi penuh. Bila hasil CRF 18 melebihi batas kirim Telegram 50 MB,
   render otomatis turun tangga kualitas (CRF 23, lalu CRF 28) sampai
   dapat dikirim.
-- Bila unduhan video utama gagal, ukurannya melebihi 20 MB, atau folder
-  outro kosong/gagal diunduh, bot mengirim pesan error yang jelas ke chat
-  dan workflow berhenti dengan status gagal.
+- Bila unduhan video utama gagal, ukurannya melebihi 20 MB, link outro
+  topik belum diatur, atau folder outro kosong/gagal diunduh, bot
+  mengirim pesan error yang jelas ke chat dan workflow berhenti dengan
+  status gagal.

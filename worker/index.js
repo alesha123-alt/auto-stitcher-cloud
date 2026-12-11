@@ -1,16 +1,21 @@
 // Auto-Stitcher Cloud — Cloudflare Worker
-// Menerima webhook Telegram berisi file video utama, lalu memicu
-// GitHub Actions lewat repository_dispatch (render_batch).
-// Klip outro tetap diambil dari folder Google Drive oleh pipeline.
+// Menerima webhook Telegram:
+//   - Pesan teks berisi link folder Google Drive -> simpan sebagai folder
+//     aset (outro) milik topik tersebut di Workers KV (binding OUTRO_STORE).
+//   - Pesan video -> picu GitHub Actions lewat repository_dispatch
+//     (render_batch) dengan outro_drive_url milik topik tersebut.
 //
 // Environment variables / secrets yang dibutuhkan:
 //   TELEGRAM_BOT_TOKEN  token bot Telegram
 //   GITHUB_OWNER        pemilik repo, mis. "alesha123-alt"
 //   GITHUB_REPO         nama repo, mis. "auto-stitcher-cloud"
 //   GITHUB_PAT          Personal Access Token GitHub untuk repository_dispatch
+//   OUTRO_STORE         binding KV namespace untuk link folder per topik
 
 // Bot API hanya dapat mengunduh file hingga 20 MB untuk bot.
 const MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
+
+const DRIVE_LINK_REGEX = /(?:https?:\/\/)?drive\.google\.com\/[^\s]+/;
 
 async function sendTelegramMessage(env, chatId, text, threadId) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
@@ -29,6 +34,19 @@ async function sendTelegramMessage(env, chatId, text, threadId) {
   }
 }
 
+function topicKey(chatId, threadId) {
+  return `${chatId}:${threadId || "general"}`;
+}
+
+function extractDriveLink(text) {
+  const match = (text || "").match(DRIVE_LINK_REGEX);
+  if (!match) return null;
+  // Buang tanda baca penutup yang mungkin menempel di akhir link,
+  // lalu pastikan skema https:// ada.
+  const cleaned = match[0].replace(/[)\].,;]+$/, "");
+  return cleaned.startsWith("http") ? cleaned : `https://${cleaned}`;
+}
+
 function extractVideo(msg) {
   if (msg.video && msg.video.file_id) {
     return { fileId: msg.video.file_id, fileSize: msg.video.file_size };
@@ -44,16 +62,33 @@ function extractVideo(msg) {
   return null;
 }
 
+async function kvGetOutro(env, key) {
+  if (!env.OUTRO_STORE) return null;
+  try {
+    return await env.OUTRO_STORE.get(key);
+  } catch (err) {
+    console.error("Gagal membaca OUTRO_STORE:", err);
+    return null;
+  }
+}
+
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
-  "Kirim file video utama langsung ke chat ini.",
-  "Tulis caption pada video bila ingin memakai teks hook;",
-  "caption akan ditempel sebagai judul di video utama.",
-  "Tanpa caption, video diproses bersih tanpa teks.",
+  "Setiap topik punya folder aset (outro) sendiri:",
   "",
-  "Catatan: ukuran video maks. 20 MB (batas unduhan Bot API).",
-  "Hasil render (video utama + outro 3 detik) akan dikirim balik ke chat ini.",
+  "1️⃣ Kirim link folder Google Drive berisi klip outro ke topik ini",
+  "    untuk menyimpan folder aset topik ini. Kirim link baru kapan pun",
+  "    untuk menggantinya. Ketik /outro untuk melihat link tersimpan.",
+  "",
+  "2️⃣ Kirim file video utama ke topik ini untuk memproses render.",
+  "    Tulis caption pada video bila ingin memakai teks hook;",
+  "    tanpa caption, video diproses bersih tanpa teks.",
+  "",
+  "Catatan: ukuran video maks. 20 MB (batas unduhan Bot API),",
+  "klip outro sebaiknya berdurasi lebih dari 3 detik, dan folder Drive",
+  "dibagikan dengan akses 'siapa saja yang memiliki link'.",
+  "Hasil render (video utama + outro 3 detik) dikirim balik ke topik ini.",
 ].join("\n");
 
 export default {
@@ -67,8 +102,8 @@ export default {
 
     try {
       const update = await request.json();
-      // edited_message sengaja tidak diproses agar edit caption tidak
-      // memicu render ganda.
+      // edited_message sengaja tidak diproses agar edit pesan tidak
+      // memicu render/simpan ganda.
       const msg = update.message || update.channel_post;
 
       // Update tanpa pesan (mis. callback, reaksi) diabaikan dengan 200
@@ -82,6 +117,7 @@ export default {
         msg.message_thread_id !== undefined && msg.message_thread_id !== null
           ? String(msg.message_thread_id)
           : null;
+      const key = topicKey(chatId, threadId);
 
       const text = msg.text || "";
       if (/^\/(start|help)\b/.test(text.trim())) {
@@ -89,13 +125,51 @@ export default {
         return new Response("OK", { status: 200 });
       }
 
-      const video = extractVideo(msg);
-      if (!video) {
-        // Pesan teks biasa / lampiran non-video diabaikan diam-diam agar
-        // bot tidak membalas setiap obrolan di grup.
+      if (/^\/outro\b/.test(text.trim())) {
+        const saved = await kvGetOutro(env, key);
+        await sendTelegramMessage(
+          env,
+          chatId,
+          saved
+            ? `📁 Folder aset topik ini:\n${saved}\n\nKirim link folder Drive baru untuk menggantinya.`
+            : "📁 Topik ini belum menyimpan folder aset. Kirim link folder Google Drive berisi klip outro ke topik ini untuk menyimpannya.",
+          threadId
+        );
         return new Response("OK", { status: 200 });
       }
 
+      const video = extractVideo(msg);
+
+      // Pesan bukan video yang mengandung link Drive -> simpan sebagai
+      // folder aset topik ini.
+      if (!video) {
+        const driveUrl = extractDriveLink(msg.text || msg.caption || "");
+        if (!driveUrl) {
+          // Pesan teks biasa tanpa link Drive diabaikan diam-diam agar
+          // bot tidak membalas setiap obrolan di grup.
+          return new Response("OK", { status: 200 });
+        }
+        if (!env.OUTRO_STORE) {
+          await sendTelegramMessage(
+            env,
+            chatId,
+            "❌ Auto-Stitcher: binding KV OUTRO_STORE belum dipasang di Worker, " +
+              "jadi link folder belum dapat disimpan. Hubungi admin bot.",
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+        await env.OUTRO_STORE.put(key, driveUrl);
+        await sendTelegramMessage(
+          env,
+          chatId,
+          "✅ Link folder aset untuk topik ini berhasil disimpan! Sekarang silakan kirim video (dengan atau tanpa caption teks) di topik ini.",
+          threadId
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      // Pesan video -> proses render dengan folder aset topik ini.
       const fileId = video.fileId;
       const hookText = (msg.caption || "").trim();
 
@@ -126,6 +200,8 @@ export default {
         return new Response("OK", { status: 200 });
       }
 
+      const savedOutroUrl = await kvGetOutro(env, key);
+
       const dispatchResponse = await fetch(
         `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
         {
@@ -145,6 +221,7 @@ export default {
                 : "",
               file_id: fileId,
               hook_text: hookText,
+              outro_drive_url: savedOutroUrl || "",
             },
           }),
         }
@@ -166,12 +243,16 @@ export default {
         return new Response("OK", { status: 200 });
       }
 
+      const hookNote = hookText
+        ? `dengan teks hook: "${hookText.slice(0, 80)}"`
+        : "tanpa teks hook";
+      const outroNote = savedOutroUrl
+        ? "Memakai folder aset topik ini."
+        : "Topik ini belum menyimpan folder aset, memakai folder default bila tersedia.";
       await sendTelegramMessage(
         env,
         chatId,
-        hookText
-          ? `⏳ Video diterima, sedang diproses dengan teks hook: "${hookText.slice(0, 80)}"`
-          : "⏳ Video diterima, sedang diproses tanpa teks hook.",
+        `⏳ Video diterima, sedang diproses ${hookNote}. ${outroNote}`,
         threadId
       );
       return new Response("OK", { status: 200 });
@@ -181,8 +262,8 @@ export default {
         await sendTelegramMessage(
           env,
           chatId,
-          "❌ Auto-Stitcher: terjadi error internal saat memproses videomu. " +
-            "Coba kirim ulang videonya.",
+          "❌ Auto-Stitcher: terjadi error internal saat memproses pesanmu. " +
+            "Coba kirim ulang.",
           threadId
         );
       }

@@ -14,13 +14,18 @@ Environment variables:
   CHAT_ID             (wajib)  chat tujuan hasil render
   THREAD_ID           (opsional, string angka) message_thread_id topik forum
   FILE_ID             (wajib)  file_id video utama dari Telegram
-  OUTRO_DRIVE_URL     (wajib)  link folder Google Drive berisi klip outro (>3 detik)
+  OUTRO_DRIVE_URL     link folder Google Drive berisi klip outro (>3 detik);
+                      berasal dari folder aset topik yang disimpan Worker di
+                      KV, atau fallback secret GitHub. Boleh kosong -> skrip
+                      mengirim pesan error agar pengguna mengirim link folder
+                      Drive ke topik tersebut terlebih dahulu
   HOOK_TEXT           (opsional) caption video; ditempel hanya pada klip utama
                                  bila terisi, dilewati sepenuhnya bila kosong
 """
 
 import os
 import random
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -156,8 +161,21 @@ def fail_with_telegram(message):
 # Unduh & pencarian file
 # ---------------------------------------------------------------------------
 
+SEND_OUTRO_LINK_HINT = (
+    "Kirim link folder Google Drive berisi klip outro ke topik ini "
+    "terlebih dahulu, lalu kirim ulang videonya."
+)
+
+
 def download_drive_folder(url, output_dir, label):
-    """Unduh isi folder Google Drive. Gagal -> error Telegram + exit(1)."""
+    """
+    Unduh isi folder Google Drive apa pun nama foldernya ke output_dir.
+
+    Isi lama output_dir dibersihkan dulu agar kandidat outro tidak
+    tercampur sisa unduhan sebelumnya. Gagal -> error Telegram + exit(1).
+    """
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"[download] Mengunduh folder {label} ke {output_dir} ...", flush=True)
     try:
@@ -168,13 +186,16 @@ def download_drive_folder(url, output_dir, label):
             use_cookies=False,
         )
     except Exception as exc:  # gdown dapat melempar berbagai jenis error
-        fail_with_telegram(f"Gagal mengunduh folder {label} dari Google Drive: {exc}")
+        fail_with_telegram(
+            f"Gagal mengunduh folder {label} dari Google Drive: {exc}. "
+            f"{SEND_OUTRO_LINK_HINT}"
+        )
         return  # tidak tercapai, untuk penenang linter
     if not result:
         fail_with_telegram(
             f"Folder {label} kosong atau tidak dapat diakses. "
             "Pastikan link folder Google Drive benar dan dibagikan "
-            "dengan akses 'siapa saja yang memiliki link'."
+            f"dengan akses 'siapa saja yang memiliki link'. {SEND_OUTRO_LINK_HINT}"
         )
 
 
@@ -586,7 +607,6 @@ def validate_required_env():
         ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
         ("CHAT_ID", CHAT_ID),
         ("FILE_ID", FILE_ID),
-        ("OUTRO_DRIVE_URL", OUTRO_DRIVE_URL),
     ]:
         if not value:
             missing.append(name)
@@ -606,13 +626,24 @@ def main():
     # Video utama: langsung dari Telegram Bot API (maks. 20 MB).
     download_main_video_from_telegram()
 
-    # Klip outro: tetap dari folder Google Drive.
+    # Klip outro: dari folder aset topik (Worker KV) atau fallback secret.
+    if not OUTRO_DRIVE_URL:
+        fail_with_telegram(
+            "Folder outro untuk topik ini belum diatur. "
+            f"{SEND_OUTRO_LINK_HINT}"
+        )
+    if "drive.google.com" not in OUTRO_DRIVE_URL:
+        fail_with_telegram(
+            "Link folder outro tersimpan bukan link Google Drive. "
+            f"{SEND_OUTRO_LINK_HINT}"
+        )
     download_drive_folder(OUTRO_DRIVE_URL, OUTRO_DIR, "outro (OUTRO_DRIVE_URL)")
     outro_videos = find_videos(OUTRO_DIR)
     if not outro_videos:
         fail_with_telegram(
-            "Folder outro kosong: tidak ditemukan file video "
-            "(.mp4/.mov/.mkv/.avi/.webm) setelah unduhan."
+            "Folder outro tidak berisi video: tidak ditemukan file video "
+            "(.mp4/.mov/.mkv/.avi/.webm) setelah unduhan. "
+            f"{SEND_OUTRO_LINK_HINT}"
         )
 
     outro_path = random.choice(outro_videos)
