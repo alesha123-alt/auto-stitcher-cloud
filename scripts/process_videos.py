@@ -51,6 +51,17 @@ OUTPUT_DIR = BASE_DIR / "output"
 # Bot API hanya dapat mengunduh file hingga 20 MB untuk bot.
 MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
 
+# Bot API hanya dapat mengirim video hingga 50 MB via sendVideo.
+MAX_TELEGRAM_SEND_BYTES = 50 * 1024 * 1024
+
+# Tangga kualitas render: mulai dari kualitas tertinggi; turun hanya
+# bila hasil render melebihi batas kirim Telegram 50 MB.
+QUALITY_LADDER = [
+    {"crf": 18, "preset": "medium", "audio_bitrate": "192k"},
+    {"crf": 23, "preset": "veryfast", "audio_bitrate": "128k"},
+    {"crf": 28, "preset": "veryfast", "audio_bitrate": "96k"},
+]
+
 OUTRO_CLIP_SECONDS = 3.0
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
@@ -106,9 +117,17 @@ def send_telegram_message(text):
         return False
 
 
-def send_telegram_video(video_path, caption=None):
+def send_telegram_video(video_path, caption=None, duration=None):
     """Kirim satu file MP4 hasil render ke Telegram via sendVideo."""
-    data = telegram_payload({"supports_streaming": "true"})
+    data = telegram_payload(
+        {
+            "width": TARGET_WIDTH,
+            "height": TARGET_HEIGHT,
+            "supports_streaming": "true",
+        }
+    )
+    if duration is not None:
+        data["duration"] = int(round(duration))
     if caption:
         data["caption"] = caption[:1024]
     with open(video_path, "rb") as video_file:
@@ -393,7 +412,7 @@ def build_drawtext_filter(hook_textfile):
 # ---------------------------------------------------------------------------
 
 VIDEO_NORMALIZE = (
-    f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+    f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
     f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps={TARGET_FPS},format=yuv420p"
 )
 AUDIO_NORMALIZE = "aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS"
@@ -418,9 +437,22 @@ def build_audio_filter(input_index, has_audio, segment_seconds, label):
     )
 
 
-def process_one_video(main_path, outro_path, output_path, hook_text=""):
+def process_one_video(
+    main_path,
+    outro_path,
+    output_path,
+    hook_text="",
+    crf=18,
+    preset="medium",
+    audio_bitrate="192k",
+):
     """
     Gabungkan satu video utama dengan potongan acak 3 detik dari outro.
+
+    Kualitas default: H.264 High Profile level 4.2, preset medium,
+    CRF 18, audio AAC 192k — tajam dan tidak mudah buram di Telegram.
+    Parameter crf/preset/audio_bitrate hanya diturunkan oleh tangga
+    fallback ukuran file (lihat render_with_size_guard).
 
     Mengembalikan dict berisi start_time dan durasi outro yang dipakai.
     Melempar RuntimeError bila ffmpeg gagal.
@@ -468,10 +500,13 @@ def process_one_video(main_path, outro_path, output_path, hook_text=""):
         "-map", "[outa]",
         "-map_metadata", "-1",
         "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "23",
+        "-preset", preset,
+        "-crf", str(crf),
+        "-profile:v", "high",
+        "-level", "4.2",
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-b:a", audio_bitrate,
         "-shortest",
         "-movflags", "+faststart",
         str(output_path),
@@ -495,7 +530,50 @@ def process_one_video(main_path, outro_path, output_path, hook_text=""):
         "clip_seconds": clip_seconds,
         "main_has_audio": main_has_audio,
         "outro_has_audio": outro_has_audio,
+        "crf": crf,
+        "preset": preset,
+        "audio_bitrate": audio_bitrate,
     }
+
+
+def render_with_size_guard(main_path, outro_path, output_path, hook_text=""):
+    """
+    Render dengan kualitas tertinggi (CRF 18), turun tangga kualitas
+    hanya bila hasil melebihi batas kirim Telegram 50 MB.
+
+    Mengembalikan info render terakhir yang ukurannya dapat dikirim.
+    Melempar RuntimeError bila semua tangga kualitas tetap terlalu besar.
+    """
+    info = None
+    for attempt, quality in enumerate(QUALITY_LADDER, start=1):
+        info = process_one_video(
+            main_path,
+            outro_path,
+            output_path,
+            hook_text=hook_text,
+            **quality,
+        )
+        size = Path(output_path).stat().st_size
+        print(
+            f"[render] Percobaan {attempt}: CRF {quality['crf']} "
+            f"preset {quality['preset']} audio {quality['audio_bitrate']} "
+            f"-> {size / (1024 * 1024):.2f} MB.",
+            flush=True,
+        )
+        if size <= MAX_TELEGRAM_SEND_BYTES:
+            info["output_size"] = size
+            return info
+        print(
+            "[render] Hasil melebihi batas kirim Telegram 50 MB; "
+            "turun ke tangga kualitas berikutnya.",
+            flush=True,
+        )
+    size_mb = Path(output_path).stat().st_size / (1024 * 1024)
+    raise RuntimeError(
+        f"Hasil render tetap {size_mb:.1f} MB setelah semua tangga kualitas, "
+        "melebihi batas kirim Telegram 50 MB. Potong durasi video utama "
+        "lalu kirim ulang."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -547,7 +625,7 @@ def main():
     )
 
     try:
-        info = process_one_video(
+        info = render_with_size_guard(
             MAIN_VIDEO_PATH, outro_path, output_path, hook_text=HOOK_TEXT
         )
         dur_main = info["main_duration"]
@@ -561,6 +639,7 @@ def main():
         send_telegram_video(
             output_path,
             caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
+            duration=dur_out,
         )
     except SystemExit:
         raise

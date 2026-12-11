@@ -95,15 +95,20 @@ diabaikan (kecuali `/start` untuk panduan).
 ## Perilaku render
 
 - Outro dipilih acak per video utama; titik potong 3 detik juga acak.
-- Video dinormalisasi ke 1080×1920 (`scale`+`crop`), 30 fps, `yuv420p`;
-  audio stereo 44100 Hz. Video tanpa trek audio diberi trek hening agar
-  penggabungan tidak error.
+- Video dinormalisasi ke 1080×1920 (`scale` Lanczos + `crop`), 30 fps,
+  `yuv420p`; audio stereo 44100 Hz. Video tanpa trek audio diberi trek
+  hening agar penggabungan tidak error.
 - Hook text dibungkus maks. 24 karakter/baris dan ditempel di bagian atas
   klip utama dengan kotak latar semi-transparan. Teks diberikan ke
   `drawtext` lewat `textfile` + `expansion=none` agar karakter khusus
   (`\`, `:`, `'`, `%`) tampil persis dan tidak merusak filtergraph.
-- Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 CRF 23 +
-  AAC 128k dengan `+faststart`.
+- Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 High
+  Profile level 4.2, preset `medium`, CRF 18 + AAC 192k dengan
+  `+faststart`, dikirim via `sendVideo` dengan `width=1080`,
+  `height=1920`, dan `supports_streaming=true` agar Telegram menampilkan
+  resolusi penuh. Bila hasil CRF 18 melebihi batas kirim Telegram 50 MB,
+  render otomatis turun tangga kualitas (CRF 23, lalu CRF 28) sampai
+  dapat dikirim.
 - Bila unduhan video utama gagal, ukurannya melebihi 20 MB, atau folder
   outro kosong/gagal diunduh, bot mengirim pesan error yang jelas ke chat
   dan workflow berhenti dengan status gagal.
