@@ -34,6 +34,16 @@ jobs:
       - name: Instal dependensi Python
         run: pip install gdown requests
 
+      # Cache file outro antar-run: folder outro jarang berubah,
+      # jadi unduhannya dilewati bila manifes masih cocok.
+      - name: Cache outro topik
+        uses: actions/cache@v4
+        with:
+          path: workspace/outro
+          key: outro-${{ github.event.client_payload.chat_id }}-${{ github.event.client_payload.thread_id }}
+          restore-keys: |
+            outro-${{ github.event.client_payload.chat_id }}-
+
       - name: Render batch dan kirim video ke Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

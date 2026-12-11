@@ -400,7 +400,39 @@ def _is_video_name(name):
     return Path(str(name)).suffix.lower() in VIDEO_EXTENSIONS
 
 
-def list_drive_videos(url, output_dir, label, hint):
+OUTRO_CACHE_MANIFEST = "outro-cache-manifest.json"
+
+
+def _load_outro_manifest(output_dir):
+    """Baca manifes cache outro; rusak/tidak ada -> dict kosong."""
+    try:
+        data = json.loads(
+            (Path(output_dir) / OUTRO_CACHE_MANIFEST).read_text(encoding="utf-8")
+        )
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_outro_manifest(output_dir, url, items):
+    """Simpan manifes cache outro (url + drive_id per rel_id)."""
+    manifest = {
+        "outro_url": url,
+        "files": {
+            item["rel_id"]: item.get("drive_id")
+            for item in items
+            if item.get("drive_id")
+        },
+    }
+    try:
+        (Path(output_dir) / OUTRO_CACHE_MANIFEST).write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+    except Exception as exc:  # cache bersifat opsional
+        print(f"[cache] Gagal menulis manifes outro: {exc}", flush=True)
+
+
+def list_drive_videos(url, output_dir, label, hint, preserve_cache=False):
     """
     Daftar video di folder Drive tanpa mengunduh semuanya.
 
@@ -408,9 +440,17 @@ def list_drive_videos(url, output_dir, label, hint):
     berdasarkan rel_id (path relatif stabil, mis. 'sub/clip.mp4').
     Bila listing selektif gagal, jatuh ke unduhan folder penuh lalu
     pindai file lokal (drive_id None = sudah terunduh).
+
+    preserve_cache=True (khusus outro): file lokal dari cache antar-run
+    dipertahankan bila manifes cocok (url sama dan drive_id sama),
+    sehingga unduhan outro yang tidak berubah dilewati.
     """
+    manifest = _load_outro_manifest(output_dir) if preserve_cache else {}
     if output_dir.exists():
-        shutil.rmtree(output_dir)
+        if preserve_cache and manifest.get("outro_url") == url:
+            pass  # cache outro masih relevan; file divalidasi per item
+        else:
+            shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"[drive] Mendata folder {label} ...", flush=True)
     listing = None
@@ -431,6 +471,7 @@ def list_drive_videos(url, output_dir, label, hint):
     if listing:
         videos = []
         seen = set()
+        manifest_files = manifest.get("files") or {}
         for item in listing:
             rel_id = str(getattr(item, "path", "")).replace("\\", "/")
             if not rel_id or not _is_video_name(rel_id):
@@ -438,11 +479,24 @@ def list_drive_videos(url, output_dir, label, hint):
             if rel_id in seen:
                 continue
             seen.add(rel_id)
+            drive_id = getattr(item, "id", None)
+            local_path = output_dir / rel_id
+            cached = bool(
+                preserve_cache
+                and drive_id
+                and manifest_files.get(rel_id) == drive_id
+                and local_path.exists()
+                and local_path.stat().st_size > 0
+            )
+            if preserve_cache and not cached and local_path.exists():
+                # File lama dengan drive_id berbeda: paksa unduh ulang.
+                local_path.unlink()
             videos.append(
                 {
                     "rel_id": rel_id,
-                    "drive_id": getattr(item, "id", None),
-                    "local_path": output_dir / rel_id,
+                    "drive_id": drive_id,
+                    "local_path": local_path,
+                    "cached": cached,
                 }
             )
         videos.sort(key=lambda v: v["rel_id"].lower())
@@ -897,6 +951,7 @@ def main():
     outro_videos = list_drive_videos(
         OUTRO_URL, OUTRO_DIR, "Video Akhir/Outro (OUTRO_URL)",
         hint=SEND_OUTRO_LINK_HINT,
+        preserve_cache=True,
     )
     if not outro_videos:
         fail_with_telegram(
@@ -951,6 +1006,9 @@ def main():
         download_selected(selected + list(needed_outros.values()))
     except RuntimeError as exc:
         fail_with_telegram(str(exc))
+    # Perbarui manifes cache outro agar run berikutnya melewati
+    # unduhan outro yang tidak berubah.
+    write_outro_manifest(OUTRO_DIR, OUTRO_URL, outro_videos)
 
     # Tentukan potongan outro (titik mulai + durasi acak dalam
     # rentang; perlu durasi outro terunduh).

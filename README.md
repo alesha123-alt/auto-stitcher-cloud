@@ -78,7 +78,7 @@ Worker membutuhkan variabel/secrets berikut:
 | `OUTRO_STORE` | KV binding | KV namespace penyimpan state JSON per topik, key `topic:chat_id:thread_id` (`general` untuk chat tanpa topik) |
 
 Konfigurasi permanen Worker (binding KV `OUTRO_STORE`, vars
-`GITHUB_OWNER`/`GITHUB_REPO`, dan tiga cron pengingat) dikunci di
+`GITHUB_OWNER`/`GITHUB_REPO`, dan cron tiap 5 menit) dikunci di
 `wrangler.toml` pada **root repo**, sehingga Cloudflare Workers Builds
 (root directory = root repo, deploy command `npx wrangler deploy`)
 dan deploy manual memakai konfigurasi yang sama dan tidak tertimpa
@@ -162,13 +162,22 @@ membatalkan penantian jumlah lalu menjalankan perintah itu, dan
 mengirim `count`, `main_url`, dan `outro_url` ke GitHub Actions serta
 mencatat `last_generated_date` (WIB) dan `today_count` topik.
 
-Pengingat produksi cerdas berjalan pukul 05.00, 12.00, dan 19.00 WIB
-(cron UTC `0 22`, `0 5`, `0 12` pada `[triggers]` di `wrangler.toml`,
-atau pasang manual di Cloudflare Settings → Trigger Events): topik
-yang foldernya lengkap, pengingatnya aktif, dan belum berproduksi hari
-ini (berdasarkan `last_generated_date` WIB) menerima pesan pengingat
-sesuai jamnya. Atur dengan `/reminder`, `/reminder on`, atau
-`/reminder off` per topik. Bila binding KV `OUTRO_STORE`
+Produksi terjadwal per topik diatur dengan `/jadwal 05:00 6` (buat 6
+video tiap 05.00 WIB), `/jadwal off` untuk mematikan, dan `/jadwal`
+untuk melihat status. Jadwal hanya berjalan bila folder Video Utama
+dan Outro topik sudah lengkap; folder belum lengkap diberi tahu
+sekali per hari. Status jadwal juga tampil di `/cekfolder`. File
+outro di-cache antar-run GitHub Actions (manifes per topik), jadi
+unduhan outro yang tidak berubah dilewati.
+
+Pengingat produksi cerdas berjalan pukul 05.00, 12.00, dan 19.00 WIB:
+cron Worker berjalan tiap 5 menit (`*/5 * * * *` pada `[triggers]`
+di `wrangler.toml`, atau pasang manual di Cloudflare Settings →
+Trigger Events) dan pengingat hanya dikirim pada slot pertama jam
+tersebut. Topik yang foldernya lengkap, pengingatnya aktif, dan
+belum berproduksi hari ini (berdasarkan `last_generated_date` WIB)
+menerima pesan pengingat sesuai jamnya. Atur dengan `/reminder`,
+`/reminder on`, atau `/reminder off` per topik. Bila binding KV `OUTRO_STORE`
 belum terpasang, perintah tanpa KV (`/start`, `/id`) tetap dibalas
 normal, sedangkan perintah yang membutuhkan KV membalas peringatan
 jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram tidak

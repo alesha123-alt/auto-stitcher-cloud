@@ -220,6 +220,10 @@ function defaultTopicState() {
     // Rentang durasi outro khusus topik (null = pakai bawaan global).
     outro_min_seconds: null,
     outro_max_seconds: null,
+    // Produksi terjadwal harian (null = nonaktif).
+    schedule_time: null,
+    schedule_count: 0,
+    schedule_last_run_date: null,
     // Batas waktu render berjalan (epoch ms); 0 = tidak ada render.
     rendering_until: 0,
   };
@@ -285,6 +289,22 @@ function parseTopicState(raw) {
         ) {
           state.rendering_until = parsed.rendering_until;
         }
+        if (
+          typeof parsed.schedule_time === "string" &&
+          /^\d{2}:\d{2}$/.test(parsed.schedule_time)
+        ) {
+          state.schedule_time = parsed.schedule_time;
+        }
+        if (
+          Number.isInteger(parsed.schedule_count) &&
+          parsed.schedule_count >= 1 &&
+          parsed.schedule_count <= 30
+        ) {
+          state.schedule_count = parsed.schedule_count;
+        }
+        if (typeof parsed.schedule_last_run_date === "string") {
+          state.schedule_last_run_date = parsed.schedule_last_run_date;
+        }
         return state;
       }
     } catch (err) {
@@ -329,6 +349,28 @@ function getTodayWIB() {
 
 function getHourWIB() {
   return new Date(Date.now() + 7 * 3600 * 1000).getUTCHours();
+}
+
+function getMinutesWIB() {
+  const now = new Date(Date.now() + 7 * 3600 * 1000);
+  return now.getUTCHours() * 60 + now.getUTCMinutes();
+}
+
+// "5:00"/"05:00" -> "05:00"; tidak valid -> null.
+function parseScheduleTime(text) {
+  const match = String(text || "").trim().match(/^(\d{1,2})[:.](\d{2})$/);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return null;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function scheduleDue(state) {
+  if (!state.schedule_time || !state.schedule_count) return false;
+  if (state.schedule_last_run_date === getTodayWIB()) return false;
+  const [hour, minute] = state.schedule_time.split(":").map(Number);
+  return getMinutesWIB() >= hour * 60 + minute;
 }
 
 const COUNT_PROMPT =
@@ -424,6 +466,67 @@ async function dispatchRenderBatch(env, clientPayload) {
   }
 }
 
+// Dispatch satu batch render untuk sebuah topik. Dipakai jalur
+// manual ("buatkan video") dan produksi terjadwal. Mengembalikan
+// { status: "dispatched" | "busy" | "config" | "failed", detail }.
+// State ditulis ulang di sini (produksi tercatat + kunci render);
+// kegagalan dispatch mengembalikan catatan produksi seperti semula.
+async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) {
+  if (state.rendering_until > Date.now()) {
+    return { status: "busy" };
+  }
+  const gh = githubConfig(env);
+  if (!gh.owner || !gh.repo || !gh.pat) {
+    return { status: "config" };
+  }
+  const previous = {
+    last_generated_date: state.last_generated_date,
+    today_count: state.today_count,
+    rendering_until: state.rendering_until,
+  };
+  recordProduction(state, count);
+  state.awaiting_count = false;
+  state.awaiting_utama = false;
+  state.awaiting_outro = false;
+  // Kunci render 25 menit (di atas timeout job 20 menit);
+  // dibersihkan Python lewat /mark-used batch_done.
+  state.rendering_until = Date.now() + 25 * 60 * 1000;
+  await writeTopicState(env, key, state);
+  const range = outroRange(env, state);
+  const result = await dispatchRenderBatch(env, {
+    chat_id: String(chatId),
+    thread_id: threadId ? String(threadId) : "",
+    topic_key: key,
+    count: String(count),
+    used_files: state.used_files,
+    main_url: state.main_url || "",
+    outro_url: state.outro_url || "",
+    last_outro_id: state.last_outro_id || "",
+    last_outro_start:
+      state.last_outro_start === null || state.last_outro_start === undefined
+        ? ""
+        : String(state.last_outro_start),
+    last_outro_duration:
+      state.last_outro_duration === null ||
+      state.last_outro_duration === undefined
+        ? ""
+        : String(state.last_outro_duration),
+    outro_min_seconds: String(range.min),
+    outro_max_seconds: String(range.max),
+  });
+  if (!result.ok) {
+    console.error(
+      `GitHub dispatch gagal: HTTP ${result.status} ${result.detail}`
+    );
+    state.last_generated_date = previous.last_generated_date;
+    state.today_count = previous.today_count;
+    state.rendering_until = previous.rendering_until;
+    await writeTopicState(env, key, state);
+    return { status: "failed", httpStatus: result.status, detail: result.detail };
+  }
+  return { status: "dispatched" };
+}
+
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
@@ -458,6 +561,7 @@ const USAGE_TEXT = [
   "/resetstok — reset stok terpakai topik ini",
   "/reminder — nyala/matikan pengingat produksi 05.00, 12.00, 19.00 WIB",
   "/outrodurasi — atur rentang durasi outro topik ini, mis. /outrodurasi 3 5",
+  "/jadwal — produksi terjadwal harian, mis. /jadwal 05:00 6",
   "/batal — batalkan proses yang sedang menunggu input",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
@@ -465,7 +569,7 @@ const USAGE_TEXT = [
 // Daftar perintah menu Telegram (tombol "/" di chat). Worker
 // memasangnya sendiri lewat setMyCommands saat versi berubah,
 // jadi menu selalu sinkron tanpa perlu BotFather.
-const COMMANDS_VERSION = "2026-12-12-outrodurasi";
+const COMMANDS_VERSION = "2026-12-12-jadwal";
 const BOT_COMMANDS = [
   { command: "start", description: "Panduan penggunaan bot" },
   { command: "utama", description: "Atur folder Video Utama topik ini" },
@@ -475,6 +579,7 @@ const BOT_COMMANDS = [
   { command: "resetstok", description: "Reset stok terpakai topik ini" },
   { command: "reminder", description: "Nyala/matikan pengingat produksi harian" },
   { command: "outrodurasi", description: "Atur rentang durasi outro topik ini" },
+  { command: "jadwal", description: "Produksi terjadwal harian topik ini" },
   { command: "batal", description: "Batalkan proses yang sedang menunggu" },
   { command: "id", description: "Lihat ID chat dan topik ini" },
   { command: "help", description: "Panduan penggunaan bot" },
@@ -673,6 +778,9 @@ async function handleTelegramUpdate(request, env) {
               `🗓️ Produksi terakhir: ${state.last_generated_date || "(belum pernah)"}`,
               `⏰ Pengingat harian: ${state.reminder === false ? "OFF" : "ON"}`,
               `🎞️ Durasi outro: acak ${formatSeconds(outroRange(env, state).min)}–${formatSeconds(outroRange(env, state).max)} detik (${outroRange(env, state).source === "topik" ? "pengaturan topik" : "bawaan"}; atur dengan /outrodurasi)`,
+              state.schedule_time
+                ? `⏰ Produksi terjadwal: ${state.schedule_count} video tiap ${state.schedule_time.replace(":", ".")} WIB (atur dengan /jadwal)`
+                : "⏰ Produksi terjadwal: nonaktif (aktifkan dengan /jadwal 05:00 6)",
               ...(state.rendering_until > Date.now()
                 ? ["🎬 Render sedang berjalan untuk topik ini."]
                 : []),
@@ -872,6 +980,86 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
+        if (name === "jadwal") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const state = await readTopicState(env, chatId, threadId);
+          const argText = text
+            .trim()
+            .replace(/^\/jadwal(?:@[a-zA-Z0-9_]+)?\s*/i, "")
+            .trim();
+          const usageLines = [
+            "⏰ Produksi terjadwal topik ini",
+            "Bot otomatis membuat video setiap hari pada jam yang diatur (WIB), hanya bila folder Video Utama dan Outro sudah lengkap.",
+            "/jadwal 05:00 6 — buat 6 video tiap 05.00 WIB",
+            "/jadwal off — matikan produksi terjadwal",
+            "/jadwal — lihat jadwal aktif",
+          ];
+          if (!argText) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                state.schedule_time
+                  ? `⏰ Jadwal aktif: ${state.schedule_count} video tiap ${state.schedule_time.replace(":", ".")} WIB.`
+                  : "⏰ Produksi terjadwal belum aktif di topik ini.",
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          if (/^(off|mati|nonaktif)$/i.test(argText)) {
+            state.schedule_time = null;
+            state.schedule_count = 0;
+            state.schedule_last_run_date = null;
+            await writeTopicState(env, key, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "🔕 Produksi terjadwal topik ini dimatikan. Ketik /jadwal 05:00 6 untuk mengaktifkannya lagi.",
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          const parts = argText.split(/\s+/);
+          const time = parts.length === 2 ? parseScheduleTime(parts[0]) : null;
+          const count = parts.length === 2 ? parseVideoCount(parts[1]) : null;
+          if (!time || !count) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                "⚠️ Format jadwal belum valid. Gunakan jam WIB dan jumlah 1-30, mis. /jadwal 05:00 6.",
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          state.schedule_time = time;
+          state.schedule_count = count;
+          state.schedule_last_run_date = null;
+          await writeTopicState(env, key, state);
+          const foldersReady = Boolean(state.main_url && state.outro_url);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              `✅ Produksi terjadwal aktif: ${count} video tiap ${time.replace(":", ".")} WIB.`,
+              foldersReady
+                ? "Folder sudah lengkap, jadwal akan berjalan otomatis."
+                : "⚠️ Folder belum lengkap: jadwal baru berjalan setelah /utama dan /outro diatur.",
+            ].join("\n"),
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
         // Perintah lain yang tidak dikenal diabaikan.
         return new Response("OK", { status: 200 });
       }
@@ -898,16 +1086,20 @@ async function handleTelegramUpdate(request, env) {
           "Tunggu sampai video selesai terkirim, lalu ketik buatkan video lagi.";
 
         const dispatchBatch = async (count) => {
-          // Penjaga antrean: satu render per topik pada satu waktu,
-          // agar dua dispatch tidak berebut stok yang sama.
-          if (countState.rendering_until > Date.now()) {
+          const outcome = await dispatchTopicBatch(env, {
+            chatId,
+            threadId,
+            key,
+            state: countState,
+            count,
+          });
+          if (outcome.status === "busy") {
             countState.awaiting_count = false;
             await writeTopicState(env, key, countState);
             await sendTelegramMessage(env, chatId, RENDERING_BUSY_TEXT, threadId);
             return;
           }
-          const gh = githubConfig(env);
-          if (!gh.owner || !gh.repo || !gh.pat) {
+          if (outcome.status === "config") {
             countState.awaiting_count = true;
             await writeTopicState(env, key, countState);
             await sendTelegramMessage(
@@ -920,57 +1112,13 @@ async function handleTelegramUpdate(request, env) {
             );
             return;
           }
-          const previous = {
-            last_generated_date: countState.last_generated_date,
-            today_count: countState.today_count,
-            rendering_until: countState.rendering_until,
-          };
-          recordProduction(countState, count);
-          countState.awaiting_count = false;
-          countState.awaiting_utama = false;
-          countState.awaiting_outro = false;
-          // Kunci render 25 menit (di atas timeout job 20 menit);
-          // dibersihkan Python lewat /mark-used batch_done.
-          countState.rendering_until = Date.now() + 25 * 60 * 1000;
-          await writeTopicState(env, key, countState);
-          const result = await dispatchRenderBatch(env, {
-            chat_id: String(msg.chat.id),
-            thread_id: msg.message_thread_id
-              ? String(msg.message_thread_id)
-              : "",
-            topic_key: key,
-            count: String(count),
-            used_files: countState.used_files,
-            main_url: countState.main_url || "",
-            outro_url: countState.outro_url || "",
-            last_outro_id: countState.last_outro_id || "",
-            last_outro_start:
-              countState.last_outro_start === null ||
-              countState.last_outro_start === undefined
-                ? ""
-                : String(countState.last_outro_start),
-            last_outro_duration:
-              countState.last_outro_duration === null ||
-              countState.last_outro_duration === undefined
-                ? ""
-                : String(countState.last_outro_duration),
-            outro_min_seconds: String(outroRange(env, countState).min),
-            outro_max_seconds: String(outroRange(env, countState).max),
-          });
-          if (!result.ok) {
-            console.error(
-              `GitHub dispatch gagal: HTTP ${result.status} ${result.detail}`
-            );
-            countState.last_generated_date = previous.last_generated_date;
-            countState.today_count = previous.today_count;
-            countState.rendering_until = previous.rendering_until;
-            await writeTopicState(env, key, countState);
+          if (outcome.status === "failed") {
             await sendTelegramMessage(
               env,
               chatId,
               `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
-                `(HTTP ${result.status}). Detail: ` +
-                `${String(result.detail || "").trim().slice(0, 300) || "(tanpa detail)"}\n` +
+                `(HTTP ${outcome.httpStatus}). Detail: ` +
+                `${String(outcome.detail || "").trim().slice(0, 300) || "(tanpa detail)"}\n` +
                 `Produksi belum tercatat; ketik buatkan video untuk mencoba lagi.`,
               threadId
             );
@@ -1189,10 +1337,16 @@ function reminderMessageForHour(hourWIB) {
   );
 }
 
-async function handleScheduledReminders(env) {
+async function handleScheduledTasks(env) {
   if (!env.OUTRO_STORE) return;
   const today = getTodayWIB();
-  const message = reminderMessageForHour(getHourWIB());
+  const hourWIB = getHourWIB();
+  const minuteWIB = getMinutesWIB() % 60;
+  // Cron berjalan tiap 5 menit; pengingat hanya dikirim pada slot
+  // pertama jam 05/12/19 WIB agar tidak berulang.
+  const reminderSlot =
+    minuteWIB < 5 && [5, 12, 19].includes(hourWIB);
+  const message = reminderMessageForHour(hourWIB);
   let cursor;
   do {
     const page = await env.OUTRO_STORE.list({
@@ -1207,6 +1361,64 @@ async function handleScheduledReminders(env) {
         : parts[1];
       const threadId = parts[2] === "general" ? null : parts[2];
       const state = parseTopicState(await env.OUTRO_STORE.get(entry.name));
+
+      // Produksi terjadwal: hanya berjalan bila folder utama dan
+      // outro sudah lengkap; folder belum lengkap diberi tahu
+      // sekali per hari.
+      if (scheduleDue(state)) {
+        if (!state.main_url || !state.outro_url) {
+          state.schedule_last_run_date = today;
+          await writeTopicState(env, entry.name, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            "⏰ Jadwal produksi hari ini dilewati karena folder belum lengkap. " +
+              "Atur folder dengan /utama dan /outro agar jadwal berjalan besok.",
+            threadId
+          );
+        } else if (state.rendering_until > Date.now()) {
+          // Render manual sedang berjalan; jadwal dicoba lagi pada
+          // putaran cron berikutnya.
+        } else {
+          const outcome = await dispatchTopicBatch(env, {
+            chatId,
+            threadId,
+            key: entry.name,
+            state,
+            count: state.schedule_count,
+          });
+          state.schedule_last_run_date = today;
+          await writeTopicState(env, entry.name, state);
+          if (outcome.status === "dispatched") {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                `⏰ Produksi terjadwal dimulai: render ${state.schedule_count} video sedang berjalan di GitHub Actions...`,
+                `📦 Produksi hari ini: ${state.today_count} video.`,
+              ].join("\n"),
+              threadId
+            );
+          } else if (outcome.status === "config") {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "❌ Produksi terjadwal gagal: konfigurasi Worker belum lengkap (GITHUB_OWNER/GITHUB_REPO/GITHUB_PAT). Hubungi admin bot.",
+              threadId
+            );
+          } else if (outcome.status === "failed") {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              `❌ Produksi terjadwal gagal memicu render (HTTP ${outcome.httpStatus}). Detail: ${String(outcome.detail || "").trim().slice(0, 300) || "(tanpa detail)"}\nKetik buatkan video untuk mencoba manual.`,
+              threadId
+            );
+          }
+        }
+        continue;
+      }
+
+      if (!reminderSlot) continue;
       if (state.reminder === false) continue;
       if (!state.main_url || !state.outro_url) continue;
       if (state.last_generated_date === today) continue;
@@ -1297,7 +1509,7 @@ async function handleMarkUsed(request, env) {
 export default {
   async scheduled(event, env, ctx) {
     try {
-      await handleScheduledReminders(env);
+      await handleScheduledTasks(env);
     } catch (err) {
       console.error("Scheduled reminder error:", err);
     }
