@@ -7,11 +7,12 @@ on:
 jobs:
   stitch:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Instal FFmpeg dan font DejaVu
+      - name: Instal FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Siapkan Python
@@ -40,3 +41,33 @@ jobs:
           if [ -n "$OUTRO_URL" ]; then echo "::add-mask::$OUTRO_URL"; fi
           if [ -n "$TOPIC_KEY" ]; then echo "::add-mask::$TOPIC_KEY"; fi
           python scripts/process_videos.py
+
+      # Jaring pengaman: skrip Python sudah mengirim detail errornya
+      # sendiri ke Telegram, tetapi kegagalan di luar skrip (instalasi,
+      # timeout 20 menit, pembatalan) hanya tertangkap langkah ini.
+      - name: Notifikasi Telegram jika gagal
+        if: failure() || cancelled()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          THREAD_ID: ${{ github.event.client_payload.thread_id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "Token/chat kosong, notifikasi kegagalan dilewati."
+            exit 0
+          fi
+          TEXT="❌ Auto-Stitcher gagal di GitHub Actions (status: ${JOB_STATUS}). Render batch tidak selesai; cek log workflow untuk detailnya, lalu ketik buatkan video untuk mencoba lagi."
+          send() {
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${CHAT_ID}" \
+              --data-urlencode "text=${TEXT}" "$@"
+          }
+          if [ -n "$THREAD_ID" ] && [ "$THREAD_ID" != "general" ] && [ "$THREAD_ID" != "1" ]; then
+            RESP=$(send --data-urlencode "message_thread_id=${THREAD_ID}")
+            case "$RESP" in
+              *"message thread not found"*) send ;;
+            esac
+          else
+            send
+          fi

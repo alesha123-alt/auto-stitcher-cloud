@@ -26,7 +26,7 @@ sama. File video yang dikirim langsung ke chat tidak diproses.
 | File | Fungsi |
 |---|---|
 | `scripts/process_videos.py` | Pipeline utama: unduh Drive, render ffmpeg, kirim ke Telegram |
-| `.github/workflows/stitcher.yml` | Workflow GitHub Actions, dipicu `repository_dispatch` tipe `stitch_batch` |
+| `.github/workflows/stitcher.yml` | Workflow GitHub Actions (timeout job 20 menit, notifikasi Telegram bila gagal/dibatalkan), dipicu `repository_dispatch` tipe `stitch_batch` |
 | `worker/index.js` | Cloudflare Worker: `GET /` health check, `POST /` & `POST /webhook` webhook Telegram, `POST /mark-used` sinkronisasi stok |
 | `wrangler.toml` | Konfigurasi permanen Worker di root repo (binding KV, vars, cron) untuk Workers Builds & `wrangler deploy` |
 
@@ -192,11 +192,11 @@ dikirim langsung ke chat tidak diproses sama sekali.
   `yuv420p`; audio stereo 44100 Hz. Video tanpa trek audio diberi trek
   hening agar penggabungan tidak error.
 - Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 High
-  Profile level 4.2, preset `medium`, CRF 18 + AAC 192k dengan
+  Profile level 4.2, preset `ultrafast`, CRF 23 + AAC 128k dengan
   `+faststart`, dikirim via `sendVideo` dengan `width=1080`,
   `height=1920`, dan `supports_streaming=true` agar Telegram menampilkan
-  resolusi penuh. Bila hasil CRF 18 melebihi batas kirim Telegram 50 MB,
-  render otomatis turun tangga kualitas (CRF 23, lalu CRF 28) sampai
+  resolusi penuh. Bila hasil CRF 23 melebihi batas kirim Telegram 50 MB,
+  render otomatis turun tangga kualitas (CRF 28, lalu CRF 32) sampai
   dapat dikirim.
 - Bila folder Video Utama/Outro topik belum diatur atau kosong/gagal
   diunduh, bot mengirim pesan error yang jelas ke chat dan workflow

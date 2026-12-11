@@ -66,12 +66,13 @@ OUTPUT_DIR = BASE_DIR / "output"
 # Bot API hanya dapat mengirim video hingga 50 MB via sendVideo.
 MAX_TELEGRAM_SEND_BYTES = 50 * 1024 * 1024
 
-# Tangga kualitas render: mulai dari kualitas tertinggi; turun hanya
-# bila hasil render melebihi batas kirim Telegram 50 MB.
+# Tangga kualitas render: preset ultrafast CRF 23 agar render batch
+# cepat di GitHub Actions; turun hanya bila hasil render melebihi
+# batas kirim Telegram 50 MB.
 QUALITY_LADDER = [
-    {"crf": 18, "preset": "medium", "audio_bitrate": "192k"},
-    {"crf": 23, "preset": "veryfast", "audio_bitrate": "128k"},
-    {"crf": 28, "preset": "veryfast", "audio_bitrate": "96k"},
+    {"crf": 23, "preset": "ultrafast", "audio_bitrate": "128k"},
+    {"crf": 28, "preset": "ultrafast", "audio_bitrate": "96k"},
+    {"crf": 32, "preset": "ultrafast", "audio_bitrate": "64k"},
 ]
 
 OUTRO_CLIP_SECONDS = 3.0
@@ -521,15 +522,15 @@ def process_one_video(
     main_path,
     outro_path,
     output_path,
-    crf=18,
-    preset="medium",
-    audio_bitrate="192k",
+    crf=23,
+    preset="ultrafast",
+    audio_bitrate="128k",
 ):
     """
     Gabungkan satu video utama dengan potongan acak 3 detik dari outro.
 
-    Kualitas default: H.264 High Profile level 4.2, preset medium,
-    CRF 18, audio AAC 192k — tajam dan tidak mudah buram di Telegram.
+    Kualitas default: H.264 High Profile level 4.2, preset ultrafast,
+    CRF 23, audio AAC 128k — render cepat untuk batch di GitHub Actions.
     Parameter crf/preset/audio_bitrate hanya diturunkan oleh tangga
     fallback ukuran file (lihat render_with_size_guard).
 
@@ -611,7 +612,7 @@ def render_with_size_guard(
     progress_label="1/1",
 ):
     """
-    Render dengan kualitas tertinggi (CRF 18), turun tangga kualitas
+    Render dengan preset ultrafast CRF 23, turun tangga kualitas
     hanya bila hasil melebihi batas kirim Telegram 50 MB.
 
     Mengembalikan info render terakhir yang ukurannya dapat dikirim.
