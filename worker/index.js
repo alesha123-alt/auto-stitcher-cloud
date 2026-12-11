@@ -1,6 +1,7 @@
 // Auto-Stitcher Cloud — Cloudflare Worker
-// Menerima webhook Telegram, mengekstrak link folder Google Drive + teks hook,
-// lalu memicu GitHub Actions lewat repository_dispatch (render_batch).
+// Menerima webhook Telegram berisi file video utama, lalu memicu
+// GitHub Actions lewat repository_dispatch (render_batch).
+// Klip outro tetap diambil dari folder Google Drive oleh pipeline.
 //
 // Environment variables / secrets yang dibutuhkan:
 //   TELEGRAM_BOT_TOKEN  token bot Telegram
@@ -8,7 +9,8 @@
 //   GITHUB_REPO         nama repo, mis. "auto-stitcher-cloud"
 //   GITHUB_PAT          Personal Access Token GitHub untuk repository_dispatch
 
-const DRIVE_LINK_REGEX = /https:\/\/drive\.google\.com\/[^\s]+/;
+// Bot API hanya dapat mengunduh file hingga 20 MB untuk bot.
+const MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
 
 async function sendTelegramMessage(env, chatId, text, threadId) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
@@ -27,32 +29,31 @@ async function sendTelegramMessage(env, chatId, text, threadId) {
   }
 }
 
-function extractDriveLink(text) {
-  const match = text.match(DRIVE_LINK_REGEX);
-  if (!match) return null;
-  // Buang tanda baca penutup yang mungkin menempel di akhir link.
-  return match[0].replace(/[)\].,;]+$/, "");
-}
-
-function extractHookText(text, driveLink) {
-  return text
-    .replace(driveLink, "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .join("\n")
-    .trim();
+function extractVideo(msg) {
+  if (msg.video && msg.video.file_id) {
+    return { fileId: msg.video.file_id, fileSize: msg.video.file_size };
+  }
+  if (
+    msg.document &&
+    msg.document.file_id &&
+    typeof msg.document.mime_type === "string" &&
+    msg.document.mime_type.startsWith("video/")
+  ) {
+    return { fileId: msg.document.file_id, fileSize: msg.document.file_size };
+  }
+  return null;
 }
 
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
-  "Kirim pesan berisi link folder Google Drive klip utama.",
-  "Teks lain di luar link akan dipakai sebagai judul (hook) di video.",
+  "Kirim file video utama langsung ke chat ini.",
+  "Tulis caption pada video bila ingin memakai teks hook;",
+  "caption akan ditempel sebagai judul di video utama.",
+  "Tanpa caption, video diproses bersih tanpa teks.",
   "",
-  "Contoh:",
-  "Judul Hook Video Kamu",
-  "https://drive.google.com/drive/folders/XXXX",
+  "Catatan: ukuran video maks. 20 MB (batas unduhan Bot API).",
+  "Hasil render (video utama + outro 3 detik) akan dikirim balik ke chat ini.",
 ].join("\n");
 
 export default {
@@ -66,7 +67,9 @@ export default {
 
     try {
       const update = await request.json();
-      const msg = update.message || update.edited_message || update.channel_post;
+      // edited_message sengaja tidak diproses agar edit caption tidak
+      // memicu render ganda.
+      const msg = update.message || update.channel_post;
 
       // Update tanpa pesan (mis. callback, reaksi) diabaikan dengan 200
       // agar Telegram tidak mengulang pengiriman webhook.
@@ -80,21 +83,37 @@ export default {
           ? String(msg.message_thread_id)
           : null;
 
-      const text = msg.text || msg.caption || "";
-
+      const text = msg.text || "";
       if (/^\/(start|help)\b/.test(text.trim())) {
         await sendTelegramMessage(env, chatId, USAGE_TEXT, threadId);
         return new Response("OK", { status: 200 });
       }
 
-      const mainDriveUrl = extractDriveLink(text);
-      if (!mainDriveUrl) {
-        // Bukan pesan perintah render; abaikan diam-diam agar bot tidak
-        // membalas setiap obrolan biasa di grup.
+      const video = extractVideo(msg);
+      if (!video) {
+        // Pesan teks biasa / lampiran non-video diabaikan diam-diam agar
+        // bot tidak membalas setiap obrolan di grup.
         return new Response("OK", { status: 200 });
       }
 
-      const hookText = extractHookText(text, mainDriveUrl);
+      const fileId = video.fileId;
+      const hookText = (msg.caption || "").trim();
+
+      if (
+        typeof video.fileSize === "number" &&
+        video.fileSize > MAX_TELEGRAM_FILE_BYTES
+      ) {
+        const sizeMb = (video.fileSize / (1024 * 1024)).toFixed(1);
+        await sendTelegramMessage(
+          env,
+          chatId,
+          `❌ Video terlalu besar (${sizeMb} MB). Bot API hanya dapat ` +
+            `mengunduh file maks. 20 MB. Kompres atau potong videonya ` +
+            `lalu kirim ulang.`,
+          threadId
+        );
+        return new Response("OK", { status: 200 });
+      }
 
       if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_PAT) {
         await sendTelegramMessage(
@@ -120,9 +139,11 @@ export default {
           body: JSON.stringify({
             event_type: "render_batch",
             client_payload: {
-              chat_id: chatId,
-              thread_id: threadId ?? "",
-              main_drive_url: mainDriveUrl,
+              chat_id: String(msg.chat.id),
+              thread_id: msg.message_thread_id
+                ? String(msg.message_thread_id)
+                : "",
+              file_id: fileId,
               hook_text: hookText,
             },
           }),
@@ -148,8 +169,9 @@ export default {
       await sendTelegramMessage(
         env,
         chatId,
-        "⏳ Batch diterima. Render dimulai di GitHub Actions — " +
-          "video hasil akan dikirim ke chat ini satu per satu.",
+        hookText
+          ? `⏳ Video diterima, sedang diproses dengan teks hook: "${hookText.slice(0, 80)}"`
+          : "⏳ Video diterima, sedang diproses tanpa teks hook.",
         threadId
       );
       return new Response("OK", { status: 200 });
@@ -159,8 +181,8 @@ export default {
         await sendTelegramMessage(
           env,
           chatId,
-          "❌ Auto-Stitcher: terjadi error internal saat memproses pesanmu. " +
-            "Coba kirim ulang link folder Google Drive-nya.",
+          "❌ Auto-Stitcher: terjadi error internal saat memproses videomu. " +
+            "Coba kirim ulang videonya.",
           threadId
         );
       }

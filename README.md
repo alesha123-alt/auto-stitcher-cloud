@@ -4,18 +4,19 @@ Sistem produksi video otomatis berbasis cloud:
 
 ```
 Telegram ──► Cloudflare Worker ──► GitHub Actions ──► Telegram
-                  │                       │
-                  │                       ├─ unduh folder Drive (gdown)
+(file video)      │                       │
+                  │                       ├─ unduh video utama (Bot API getFile)
+                  │                       ├─ unduh folder outro Drive (gdown)
                   │                       ├─ ffmpeg: video utama + outro 3 detik
                   └─ repository_dispatch  └─ sendVideo hasil render
-Google Drive ─────────────────────────────┘
+Google Drive (outro) ─────────────────────┘
 ```
 
-Kirim satu pesan ke bot Telegram berisi link folder Google Drive klip utama.
-Sistem akan mengunduh folder tersebut dan folder outro, menggabungkan setiap
-video utama dengan potongan acak tepat 3 detik dari salah satu video outro
-(dinormalisasi ke vertikal 1080×1920, 30 fps), lalu mengirim tiap hasil
-render kembali ke chat yang sama.
+Kirim file video utama langsung ke bot Telegram. Sistem mengunduh video
+tersebut dari Telegram, mengambil satu klip outro acak dari folder Google
+Drive, menggabungkannya dengan potongan acak tepat 3 detik dari outro
+(dinormalisasi ke vertikal 1080×1920, 30 fps), lalu mengirim hasil render
+kembali ke chat yang sama.
 
 ## Struktur repo
 
@@ -28,13 +29,14 @@ render kembali ke chat yang sama.
 
 ## Persiapan
 
-### 1. Folder Google Drive
+### 1. Folder Google Drive (outro)
 
-- Siapkan **folder utama** berisi klip video yang akan diproses
+- Siapkan **folder outro** berisi klip outro berdurasi **lebih dari 3 detik**
   (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm` — subfolder ikut dicari).
-- Siapkan **folder outro** berisi klip outro berdurasi **lebih dari 3 detik**.
-- Bagikan kedua folder dengan akses **"Siapa saja yang memiliki link"**
+- Bagikan folder tersebut dengan akses **"Siapa saja yang memiliki link"**
   agar `gdown` dapat mengunduhnya tanpa login.
+- Video utama **tidak** lewat Drive: video dikirim langsung sebagai file
+  video di Telegram (maks. **20 MB**, batas unduhan Bot API).
 
 ### 2. Secrets GitHub
 
@@ -46,9 +48,9 @@ tambahkan:
 | `TELEGRAM_BOT_TOKEN` | Token bot Telegram (dari @BotFather) |
 | `OUTRO_DRIVE_URL` | Link folder Google Drive berisi klip outro |
 
-Data per-batch (`chat_id`, `thread_id`, `main_drive_url`, `hook_text`)
-dikirim lewat `client_payload` dari Worker, bukan dari secrets. Link folder
-utama dan chat ID di-mask di log workflow agar tidak tampil di log publik.
+Data per-video (`chat_id`, `thread_id`, `file_id`, `hook_text`) dikirim
+lewat `client_payload` dari Worker, bukan dari secrets. `file_id` dan chat
+ID di-mask di log workflow agar tidak tampil di log publik.
 
 ### 3. Cloudflare Worker
 
@@ -78,20 +80,17 @@ https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=<URL_WORKER>
 
 ## Cara memakai
 
-Kirim pesan ke bot (chat pribadi atau grup/topik forum). Teks apa pun di
-luar link akan dipakai sebagai **hook text** — judul yang ditempel hanya
-pada klip utama, bukan pada outro.
+Kirim **file video** ke bot (chat pribadi atau grup/topik forum), sebagai
+video biasa atau dokumen video. **Caption** pada video dipakai sebagai
+**hook text** — judul yang ditempel hanya pada klip utama, bukan pada
+outro. Tanpa caption, video diproses bersih tanpa teks.
 
-Contoh format pesan:
+Contoh: lampirkan video, isi caption `Judul Hook Video Kamu`, kirim.
 
-```
-Judul Hook Video Kamu
-https://drive.google.com/drive/folders/XXXX
-```
-
-Link saja tanpa teks juga bisa (tanpa judul). Bot membalas bahwa batch
-diterima, lalu video hasil dikirim satu per satu ke chat/topik yang sama,
-ditutup pesan ringkasan jumlah berhasil/gagal.
+Bot membalas bahwa video sedang diproses (dengan atau tanpa teks hook),
+lalu hasil render dikirim balik ke chat/topik yang sama dengan caption
+bukti durasi, mis. `Durasi: 12.0s -> 15.0s`. Pesan teks biasa tanpa video
+diabaikan (kecuali `/start` untuk panduan).
 
 ## Perilaku render
 
@@ -105,5 +104,6 @@ ditutup pesan ringkasan jumlah berhasil/gagal.
   (`\`, `:`, `'`, `%`) tampil persis dan tidak merusak filtergraph.
 - Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 CRF 23 +
   AAC 128k dengan `+faststart`.
-- Bila folder kosong atau unduhan gagal, bot mengirim pesan error ke chat
+- Bila unduhan video utama gagal, ukurannya melebihi 20 MB, atau folder
+  outro kosong/gagal diunduh, bot mengirim pesan error yang jelas ke chat
   dan workflow berhenti dengan status gagal.

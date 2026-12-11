@@ -28,9 +28,9 @@ jobs:
           OUTRO_DRIVE_URL: ${{ secrets.OUTRO_DRIVE_URL }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
-          MAIN_DRIVE_URL: ${{ github.event.client_payload.main_drive_url }}
+          FILE_ID: ${{ github.event.client_payload.file_id }}
           HOOK_TEXT: ${{ github.event.client_payload.hook_text }}
         run: |
-          echo "::add-mask::$MAIN_DRIVE_URL"
           echo "::add-mask::$CHAT_ID"
+          echo "::add-mask::$FILE_ID"
           python scripts/process_videos.py
