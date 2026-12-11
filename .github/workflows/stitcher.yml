@@ -1,0 +1,36 @@
+name: Auto Stitcher Cloud
+
+on:
+  repository_dispatch:
+    types: [render_batch]
+
+jobs:
+  stitch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instal FFmpeg dan font DejaVu
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Siapkan Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instal dependensi Python
+        run: pip install gdown requests
+
+      - name: Render dan kirim video ke Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          OUTRO_DRIVE_URL: ${{ secrets.OUTRO_DRIVE_URL }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          THREAD_ID: ${{ github.event.client_payload.thread_id }}
+          MAIN_DRIVE_URL: ${{ github.event.client_payload.main_drive_url }}
+          HOOK_TEXT: ${{ github.event.client_payload.hook_text }}
+        run: |
+          echo "::add-mask::$MAIN_DRIVE_URL"
+          echo "::add-mask::$CHAT_ID"
+          python scripts/process_videos.py

@@ -1,0 +1,10 @@
+# Hasil unduhan Drive & render lokal/CI — jangan pernah di-commit
+workspace/
+
+# Python
+__pycache__/
+*.pyc
+
+# Node / Wrangler
+node_modules/
+.wrangler/

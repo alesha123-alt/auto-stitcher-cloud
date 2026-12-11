@@ -1,0 +1,13 @@
+# Konfigurasi deploy Cloudflare Worker Auto-Stitcher.
+# Deploy:  cd worker && npx wrangler deploy
+# Secret (jangan ditulis di file ini), pasang dengan:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put GITHUB_PAT
+
+name = "auto-stitcher-worker"
+main = "index.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+GITHUB_OWNER = "alesha123-alt"
+GITHUB_REPO = "auto-stitcher-cloud"
