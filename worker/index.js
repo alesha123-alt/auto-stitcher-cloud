@@ -462,6 +462,50 @@ const USAGE_TEXT = [
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
 
+// Daftar perintah menu Telegram (tombol "/" di chat). Worker
+// memasangnya sendiri lewat setMyCommands saat versi berubah,
+// jadi menu selalu sinkron tanpa perlu BotFather.
+const COMMANDS_VERSION = "2026-12-12-outrodurasi";
+const BOT_COMMANDS = [
+  { command: "start", description: "Panduan penggunaan bot" },
+  { command: "utama", description: "Atur folder Video Utama topik ini" },
+  { command: "outro", description: "Atur folder Video Akhir (Outro) topik ini" },
+  { command: "cekfolder", description: "Lihat folder tersimpan topik ini" },
+  { command: "stok", description: "Ringkasan status stok topik ini" },
+  { command: "resetstok", description: "Reset stok terpakai topik ini" },
+  { command: "reminder", description: "Nyala/matikan pengingat produksi harian" },
+  { command: "outrodurasi", description: "Atur rentang durasi outro topik ini" },
+  { command: "batal", description: "Batalkan proses yang sedang menunggu" },
+  { command: "id", description: "Lihat ID chat dan topik ini" },
+  { command: "help", description: "Panduan penggunaan bot" },
+];
+
+async function ensureBotCommands(env) {
+  if (!env.OUTRO_STORE || !env.TELEGRAM_BOT_TOKEN) return;
+  try {
+    const current = await env.OUTRO_STORE.get("meta:commands_version");
+    if (current === COMMANDS_VERSION) return;
+    const response = await fetch(
+      `https://api.telegram.org/bot${(env.TELEGRAM_BOT_TOKEN || "").trim()}/setMyCommands`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commands: BOT_COMMANDS }),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (data && data.ok) {
+      await env.OUTRO_STORE.put("meta:commands_version", COMMANDS_VERSION);
+      console.log("Menu perintah Telegram diperbarui:", COMMANDS_VERSION);
+    } else {
+      console.error("setMyCommands gagal:", JSON.stringify(data));
+    }
+  } catch (err) {
+    // Menu gagal dipasang tidak boleh mengganggu pemrosesan update.
+    console.error("ensureBotCommands error:", err);
+  }
+}
+
 async function handleTelegramUpdate(request, env) {
     let chatId = null;
     let threadId = null;
@@ -477,6 +521,9 @@ async function handleTelegramUpdate(request, env) {
       if (!msg || !msg.chat) {
         return new Response("OK", { status: 200 });
       }
+
+      // Pastikan menu perintah Telegram sinkron (sekali per versi).
+      await ensureBotCommands(env);
 
       chatId = String(msg.chat.id);
       threadId =
