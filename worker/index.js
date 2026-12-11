@@ -4,7 +4,7 @@
 //     Google Drive -> simpan folder Video Utama/Outro milik topik
 //     tersebut di Workers KV (binding OUTRO_STORE).
 //   - Pesan "buatkan video" + jumlah valid (1-30) -> picu GitHub Actions
-//     lewat repository_dispatch (render_batch) dengan main_url dan
+//     lewat repository_dispatch (stitch_batch) dengan main_url dan
 //     outro_url milik topik tersebut. File video yang dikirim langsung
 //     ke chat tidak diproses.
 //
@@ -22,26 +22,71 @@
 //   GITHUB_PAT          Personal Access Token GitHub untuk repository_dispatch
 //   OUTRO_STORE         binding KV namespace state topik (JSON per key
 //                       topic:<chat_id>:<thread_id|general>: main_url,
-//                       outro_url, used_files, awaiting_field, awaiting_count)
+//                       outro_url, used_files, awaiting_utama, awaiting_outro, awaiting_count)
 //   BOT_USERNAME        (opsional) username bot tanpa @, mis. "namabot";
 //                       bila diisi, perintah berakhiran @botlain diabaikan
 //   MARK_USED_SECRET    secret endpoint POST /mark-used (sinkronisasi
-//                       used_files dari GitHub Actions)
+//                       used_files dari GitHub Actions; dikirim sebagai
+//                       header Authorization: Bearer <secret> atau
+//                       X-Mark-Used-Secret)
+//
+// Endpoint HTTP:
+//   GET  /          -> 200 "Auto-Stitcher Worker Active" (health check)
+//   POST /          -> webhook Telegram
+//   POST /webhook   -> webhook Telegram
+//   POST /mark-used -> sinkronisasi used_files dari GitHub Actions
+
+// message_thread_id hanya dikirim bila threadId ada, numerik, dan
+// bukan topik General ("general"/1): Telegram menolak thread 1 sebagai
+// tujuan eksplisit di sebagian grup forum.
+function normalizeThreadId(threadId) {
+  if (threadId === undefined || threadId === null) return null;
+  const raw = String(threadId).trim();
+  if (raw === "" || raw === "general") return null;
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric === 1) return null;
+  return numeric;
+}
 
 async function sendTelegramMessage(env, chatId, text, threadId) {
-  if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
+  const token = (env.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!token || !chatId) return null;
   const payload = { chat_id: chatId, text };
-  if (threadId !== undefined && threadId !== null && threadId !== "") {
-    payload.message_thread_id = Number(threadId);
+  const numericThreadId = normalizeThreadId(threadId);
+  if (numericThreadId !== null) {
+    payload.message_thread_id = numericThreadId;
   }
-  try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+  const post = async (body) => {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     });
+    return res.json().catch(() => null);
+  };
+  try {
+    const resData = await post(payload);
+    if (!resData || !resData.ok) {
+      console.error("Telegram API Error:", JSON.stringify(resData));
+      const description = (resData && resData.description) || "";
+      if (
+        numericThreadId !== null &&
+        description.includes("message thread not found")
+      ) {
+        // Topik sudah tidak ada/ditolak: kirim ulang ke chat utama
+        // tanpa message_thread_id agar pesan tetap sampai.
+        const retryPayload = { chat_id: chatId, text };
+        const retryData = await post(retryPayload);
+        if (!retryData || !retryData.ok) {
+          console.error("Telegram API Error:", JSON.stringify(retryData));
+        }
+        return retryData;
+      }
+    }
+    return resData;
   } catch (err) {
     console.error("Gagal mengirim pesan Telegram:", err);
+    return null;
   }
 }
 
@@ -108,7 +153,8 @@ function defaultTopicState() {
     main_url: null,
     outro_url: null,
     used_files: [],
-    awaiting_field: null,
+    awaiting_utama: false,
+    awaiting_outro: false,
     awaiting_count: false,
     reminder: true,
     last_generated_date: null,
@@ -126,9 +172,11 @@ function parseTopicState(raw) {
         if (typeof parsed.main_url === "string") state.main_url = parsed.main_url;
         if (typeof parsed.outro_url === "string") state.outro_url = parsed.outro_url;
         if (Array.isArray(parsed.used_files)) state.used_files = parsed.used_files;
-        if (parsed.awaiting_field === "main_url" || parsed.awaiting_field === "outro_url") {
-          state.awaiting_field = parsed.awaiting_field;
-        }
+        state.awaiting_utama = parsed.awaiting_utama === true;
+        state.awaiting_outro = parsed.awaiting_outro === true;
+        // Migrasi state lama: awaiting_field "main_url"/"outro_url".
+        if (parsed.awaiting_field === "main_url") state.awaiting_utama = true;
+        if (parsed.awaiting_field === "outro_url") state.awaiting_outro = true;
         state.awaiting_count = parsed.awaiting_count === true;
         state.reminder = parsed.reminder !== false;
         if (typeof parsed.last_generated_date === "string") {
@@ -247,7 +295,7 @@ async function dispatchRenderBatch(env, clientPayload) {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          event_type: "render_batch",
+          event_type: "stitch_batch",
           client_payload: clientPayload,
         }),
       }
@@ -306,9 +354,9 @@ async function handleTelegramUpdate(request, env) {
 
     try {
       const update = await request.json();
-      // edited_message sengaja tidak diproses agar edit pesan tidak
-      // memicu render/simpan ganda.
-      const msg = update.message || update.channel_post;
+      // Teks dibaca dari message maupun edited_message.
+      const msg =
+        update.message || update.edited_message || update.channel_post;
 
       // Update tanpa pesan (mis. callback, reaksi) diabaikan dengan 200
       // agar Telegram tidak mengulang pengiriman webhook.
@@ -377,7 +425,8 @@ async function handleTelegramUpdate(request, env) {
             state.main_url = urls[0];
             state.outro_url = urls[1];
             state.used_files = [];
-            state.awaiting_field = null;
+            state.awaiting_utama = false;
+            state.awaiting_outro = false;
             state.awaiting_count = false;
             await writeTopicState(env, key, state);
             await sendTelegramMessage(
@@ -398,7 +447,8 @@ async function handleTelegramUpdate(request, env) {
           if (urls.length === 1) {
             state[field] = urls[0];
             if (field === "main_url") state.used_files = [];
-            state.awaiting_field = null;
+            state.awaiting_utama = false;
+            state.awaiting_outro = false;
             state.awaiting_count = false;
             await writeTopicState(env, key, state);
             await sendTelegramMessage(
@@ -422,7 +472,8 @@ async function handleTelegramUpdate(request, env) {
           }
 
           // Tanpa URL (mis. diklik dari menu grup): mulai alur 2 langkah.
-          state.awaiting_field = field;
+          state.awaiting_utama = field === "main_url";
+          state.awaiting_outro = field === "outro_url";
           state.awaiting_count = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
@@ -450,9 +501,11 @@ async function handleTelegramUpdate(request, env) {
               `📂 Video Utama: ${state.main_url || "(belum diatur)"}`,
               `🎬 Video Akhir (Outro): ${state.outro_url || "(belum diatur)"}`,
               `📦 Stok terpakai: ${state.used_files.length} file`,
-              ...(state.awaiting_field
+              `🗓️ Produksi terakhir: ${state.last_generated_date || "(belum pernah)"}`,
+              `⏰ Pengingat harian: ${state.reminder === false ? "OFF" : "ON"}`,
+              ...(state.awaiting_utama || state.awaiting_outro
                 ? [
-                    `⏳ Menunggu link ${state.awaiting_field === "main_url" ? "Video Utama" : "Video Akhir (Outro)"} — kirim link folder Drive berikutnya.`,
+                    `⏳ Menunggu link ${state.awaiting_utama ? "Video Utama" : "Video Akhir (Outro)"} — kirim link folder Drive berikutnya.`,
                   ]
                 : []),
               "",
@@ -495,7 +548,8 @@ async function handleTelegramUpdate(request, env) {
           const state = await readTopicState(env, chatId, threadId);
           const usedCount = state.used_files.length;
           state.used_files = [];
-          state.awaiting_field = null;
+          state.awaiting_utama = false;
+          state.awaiting_outro = false;
           state.awaiting_count = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
@@ -524,9 +578,11 @@ async function handleTelegramUpdate(request, env) {
             return new Response("OK", { status: 200 });
           }
           const state = await readTopicState(env, chatId, threadId);
-          const wasAwaiting = state.awaiting_count || state.awaiting_field;
+          const wasAwaiting =
+            state.awaiting_count || state.awaiting_utama || state.awaiting_outro;
           state.awaiting_count = false;
-          state.awaiting_field = null;
+          state.awaiting_utama = false;
+          state.awaiting_outro = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -569,24 +625,17 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
-      const isVideoMessage =
-        Boolean(msg.video) ||
-        (msg.document &&
-          typeof msg.document.mime_type === "string" &&
-          msg.document.mime_type.startsWith("video/"));
-      if (isVideoMessage) {
-        await sendTelegramMessage(
-          env,
-          chatId,
-          "ℹ️ File video langsung tidak diproses. Atur folder dengan " +
-            "/utama dan /outro, lalu ketik buatkan video untuk mulai produksi.",
-          threadId
-        );
+      // File video/dokumen yang dikirim langsung tidak diproses sama
+      // sekali: tanpa teks perintah/link, pesan jatuh ke jalur teks
+      // di bawah dan diabaikan diam-diam.
+
+      // Pesan tanpa teks (video, foto, stiker, dsb.) diabaikan.
+      if (!text.trim()) {
         return new Response("OK", { status: 200 });
       }
 
       // Pesan teks: perintah buatkan video / jumlah video / link Drive
-      // mengikuti state awaiting_count, awaiting_field, dan aturan 2 link.
+      // mengikuti state awaiting_count, awaiting_utama/awaiting_outro, dan aturan 2 link.
       {
         const buatkan = parseBuatkanVideo(text);
         const countState = env.OUTRO_STORE
@@ -613,7 +662,8 @@ async function handleTelegramUpdate(request, env) {
           };
           recordProduction(countState, count);
           countState.awaiting_count = false;
-          countState.awaiting_field = null;
+          countState.awaiting_utama = false;
+          countState.awaiting_outro = false;
           await writeTopicState(env, key, countState);
           const result = await dispatchRenderBatch(env, {
             chat_id: String(msg.chat.id),
@@ -637,8 +687,9 @@ async function handleTelegramUpdate(request, env) {
               env,
               chatId,
               `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
-                `(HTTP ${result.status}). Produksi belum tercatat; ` +
-                `ketik buatkan video untuk mencoba lagi.`,
+                `(HTTP ${result.status}). Detail: ` +
+                `${String(result.detail || "").slice(0, 300) || "(tanpa detail)"}\n` +
+                `Produksi belum tercatat; ketik buatkan video untuk mencoba lagi.`,
               threadId
             );
             return;
@@ -647,7 +698,7 @@ async function handleTelegramUpdate(request, env) {
             env,
             chatId,
             [
-              `⏳ Permintaan diterima! Sedang menyiapkan server untuk membuat ${count} video...`,
+              `⏳ Permintaan diterima! Render ${count} video sedang berjalan di GitHub Actions...`,
               `📦 Produksi hari ini: ${countState.today_count} video.`,
               "📡 Pantau pesan status progres berikutnya di topik ini.",
             ].join("\n"),
@@ -685,7 +736,8 @@ async function handleTelegramUpdate(request, env) {
             return new Response("OK", { status: 200 });
           }
           countState.awaiting_count = true;
-          countState.awaiting_field = null;
+          countState.awaiting_utama = false;
+          countState.awaiting_outro = false;
           await writeTopicState(env, key, countState);
           await sendTelegramMessage(
             env,
@@ -710,7 +762,7 @@ async function handleTelegramUpdate(request, env) {
           // awaiting_count tetap menunggu jumlah video.
         }
 
-        const urls = extractDriveLinks(msg.text || msg.caption || "");
+        const urls = extractDriveLinks(text);
         if (urls.length === 0) {
           // Pesan teks biasa tanpa link Drive diabaikan diam-diam agar
           // bot tidak membalas setiap obrolan di grup. State awaiting
@@ -733,7 +785,8 @@ async function handleTelegramUpdate(request, env) {
           state.main_url = urls[0];
           state.outro_url = urls[1];
           state.used_files = [];
-          state.awaiting_field = null;
+          state.awaiting_utama = false;
+          state.awaiting_outro = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -750,10 +803,11 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
-        if (state.awaiting_field === "main_url") {
+        if (state.awaiting_utama || state.awaiting_outro === "main_url") {
           state.main_url = urls[0];
           state.used_files = [];
-          state.awaiting_field = null;
+          state.awaiting_utama = false;
+          state.awaiting_outro = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -769,9 +823,10 @@ async function handleTelegramUpdate(request, env) {
           return new Response("OK", { status: 200 });
         }
 
-        if (state.awaiting_field === "outro_url") {
+        if (state.awaiting_outro) {
           state.outro_url = urls[0];
-          state.awaiting_field = null;
+          state.awaiting_utama = false;
+          state.awaiting_outro = false;
           await writeTopicState(env, key, state);
           await sendTelegramMessage(
             env,
@@ -788,7 +843,8 @@ async function handleTelegramUpdate(request, env) {
 
         // Cara lama: 1 link tanpa perintah -> folder outro topik ini.
         state.outro_url = urls[0];
-        state.awaiting_field = null;
+        state.awaiting_utama = false;
+        state.awaiting_outro = false;
         await writeTopicState(env, key, state);
         await sendTelegramMessage(
           env,
@@ -888,12 +944,13 @@ async function handleMarkUsed(request, env) {
       503
     );
   }
-  if (
-    !timingSafeEqual(
-      request.headers.get("X-Mark-Used-Secret") || "",
-      env.MARK_USED_SECRET
-    )
-  ) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerSecret = authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  const providedSecret =
+    bearerSecret || request.headers.get("X-Mark-Used-Secret") || "";
+  if (!timingSafeEqual(providedSecret, env.MARK_USED_SECRET)) {
     return jsonResponse({ ok: false, error: "secret tidak valid" }, 401);
   }
   let body;
@@ -933,16 +990,23 @@ export default {
   },
 
   async fetch(request, env) {
+    const pathname = new URL(request.url).pathname;
+    if (request.method === "GET" && pathname === "/") {
+      return new Response("Auto-Stitcher Worker Active", { status: 200 });
+    }
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
-    if (new URL(request.url).pathname === "/mark-used") {
+    if (pathname === "/mark-used") {
       try {
         return await handleMarkUsed(request, env);
       } catch (err) {
         console.error("Mark-used error:", err);
         return jsonResponse({ ok: false, error: "error internal" }, 500);
       }
+    }
+    if (pathname !== "/" && pathname !== "/webhook") {
+      return new Response("Not Found", { status: 404 });
     }
     // Verifikasi asal webhook Telegram. URL Worker bersifat publik,
     // jadi tanpa pemeriksaan ini siapa pun yang menemukan URL-nya

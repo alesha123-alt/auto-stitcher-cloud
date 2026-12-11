@@ -3,7 +3,7 @@
 Auto-Stitcher Cloud — pipeline render video otomatis (batch Google Drive).
 
 Alur:
-  Worker mengirim repository_dispatch render_batch berisi folder
+  Worker mengirim repository_dispatch stitch_batch berisi folder
   Video Utama (main_url), folder Video Akhir/Outro (outro_url), jumlah
   video (count), dan daftar file terpakai (used_files)
     -> unduh kedua folder Google Drive (gdown)
@@ -27,7 +27,7 @@ Environment variables:
   TOPIC_KEY           (opsional) key KV topik untuk sinkronisasi
                       used_files, mis. "topic:-100xxx:123"
   WORKER_URL          (opsional) URL Worker untuk POST /mark-used
-  MARK_USED_SECRET    (opsional) secret header X-Mark-Used-Secret
+  MARK_USED_SECRET    (opsional) secret header Authorization: Bearer
 """
 
 import json
@@ -83,9 +83,16 @@ TELEGRAM_API_BASE = "https://api.telegram.org"
 
 
 def thread_id_value():
-    """Kembalikan THREAD_ID sebagai int, atau None bila kosong/bukan angka."""
+    """
+    Kembalikan THREAD_ID sebagai int, atau None bila kosong/bukan angka.
+
+    Nilai 1 adalah topik General: tidak dikirim sebagai
+    message_thread_id karena Telegram menolaknya sebagai tujuan
+    eksplisit di sebagian grup forum.
+    """
     if THREAD_ID_RAW.isdigit():
-        return int(THREAD_ID_RAW)
+        value = int(THREAD_ID_RAW)
+        return value if value != 1 else None
     return None
 
 
@@ -101,6 +108,43 @@ def telegram_payload(extra=None):
     if extra:
         payload.update(extra)
     return payload
+
+
+def _response_json(response):
+    try:
+        body = response.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _thread_not_found(response):
+    return "message thread not found" in str(
+        _response_json(response).get("description", "")
+    )
+
+
+def telegram_post(method, data, timeout=30):
+    """
+    POST ke Bot API dengan fallback topik General.
+
+    Bila Telegram menolak message_thread_id ("message thread not
+    found"), kirim ulang sekali tanpa field tersebut agar pesan tetap
+    sampai ke chat utama.
+    """
+    url = f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    response = requests.post(url, data=data, timeout=timeout)
+    if "message_thread_id" in data and _thread_not_found(response):
+        print(
+            f"[telegram] {method}: topik ditolak, kirim ulang tanpa "
+            "message_thread_id",
+            flush=True,
+        )
+        retry_data = {
+            key: value for key, value in data.items() if key != "message_thread_id"
+        }
+        response = requests.post(url, data=retry_data, timeout=timeout)
+    return response
 
 
 # message_id pesan status progres yang sedang aktif (diisi send_status).
@@ -120,10 +164,8 @@ def send_status(text):
         print(f"[status] (tidak terkirim, token/chat kosong) {text}", flush=True)
         return None
     try:
-        response = requests.post(
-            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            data=telegram_payload({"text": text}),
-            timeout=30,
+        response = telegram_post(
+            "sendMessage", telegram_payload({"text": text}), timeout=30
         )
         if response.status_code != 200:
             print(
@@ -180,9 +222,9 @@ def send_uploading_action():
     if not TELEGRAM_BOT_TOKEN or not CHAT_ID:
         return False
     try:
-        response = requests.post(
-            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendChatAction",
-            data=telegram_payload({"action": "upload_video"}),
+        response = telegram_post(
+            "sendChatAction",
+            telegram_payload({"action": "upload_video"}),
             timeout=30,
         )
         return response.status_code == 200
@@ -197,10 +239,8 @@ def send_telegram_message(text):
         print(f"[telegram] (tidak terkirim, token/chat kosong) {text}", flush=True)
         return False
     try:
-        response = requests.post(
-            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            data=telegram_payload({"text": text}),
-            timeout=30,
+        response = telegram_post(
+            "sendMessage", telegram_payload({"text": text}), timeout=30
         )
         if response.status_code != 200:
             print(
@@ -228,13 +268,26 @@ def send_telegram_video(video_path, caption=None, duration=None):
         data["duration"] = int(round(duration))
     if caption:
         data["caption"] = caption[:1024]
-    with open(video_path, "rb") as video_file:
-        response = requests.post(
-            f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendVideo",
-            data=data,
-            files={"video": video_file},
-            timeout=600,
+    def _post_video(payload):
+        with open(video_path, "rb") as video_file:
+            return requests.post(
+                f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendVideo",
+                data=payload,
+                files={"video": video_file},
+                timeout=600,
+            )
+
+    response = _post_video(data)
+    if "message_thread_id" in data and _thread_not_found(response):
+        print(
+            "[telegram] sendVideo: topik ditolak, kirim ulang tanpa "
+            "message_thread_id",
+            flush=True,
         )
+        retry_data = {
+            key: value for key, value in data.items() if key != "message_thread_id"
+        }
+        response = _post_video(retry_data)
     if response.status_code != 200:
         raise RuntimeError(
             f"sendVideo gagal untuk {Path(video_path).name}: "
@@ -354,7 +407,7 @@ def report_used_files(newly_used):
         return "skipped"
     headers = {"Content-Type": "application/json"}
     if MARK_USED_SECRET:
-        headers["X-Mark-Used-Secret"] = MARK_USED_SECRET
+        headers["Authorization"] = f"Bearer {MARK_USED_SECRET}"
     try:
         response = requests.post(
             f"{WORKER_URL.rstrip('/')}/mark-used",

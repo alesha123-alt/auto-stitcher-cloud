@@ -2,7 +2,7 @@ name: Auto Stitcher Cloud
 
 on:
   repository_dispatch:
-    types: [render_batch]
+    types: [stitch_batch]
 
 jobs:
   stitch:

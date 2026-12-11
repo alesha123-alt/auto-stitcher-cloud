@@ -26,8 +26,8 @@ sama. File video yang dikirim langsung ke chat tidak diproses.
 | File | Fungsi |
 |---|---|
 | `scripts/process_videos.py` | Pipeline utama: unduh Drive, render ffmpeg, kirim ke Telegram |
-| `.github/workflows/stitcher.yml` | Workflow GitHub Actions, dipicu `repository_dispatch` tipe `render_batch` |
-| `worker/index.js` | Cloudflare Worker penerima webhook Telegram |
+| `.github/workflows/stitcher.yml` | Workflow GitHub Actions, dipicu `repository_dispatch` tipe `stitch_batch` |
+| `worker/index.js` | Cloudflare Worker: `GET /` health check, `POST /` & `POST /webhook` webhook Telegram, `POST /mark-used` sinkronisasi stok |
 | `wrangler.toml` | Konfigurasi permanen Worker di root repo (binding KV, vars, cron) untuk Workers Builds & `wrangler deploy` |
 
 ## Persiapan
@@ -131,7 +131,8 @@ Alur per topik:
 Perintah bot (di grup boleh ditulis dengan akhiran `@username_bot`,
 mis. `/start@namabot`): `/start` panduan, `/utama` mengatur folder
 Video Utama, `/outro` mengatur folder Video Akhir (Outro),
-`/cekfolder` melihat folder tersimpan, `/stok` status stok topik,
+`/cekfolder` melihat folder tersimpan, stok terpakai, produksi
+terakhir, dan status reminder; `/stok` status stok topik,
 `/resetstok` mereset stok terpakai, `/reminder` mengatur pengingat
 harian, `/batal` membatalkan penantian input, `/id` menampilkan chat
 ID dan thread ID. `/utama` dan `/outro` mendukung alur tanya-jawab 2 langkah:
@@ -142,7 +143,7 @@ sekaligus dalam satu pesan (link ke-1 = Video Utama, link ke-2 =
 Outro), atau 1 link tanpa perintah (disimpan sebagai folder outro).
 State tiap topik disimpan sebagai JSON di KV dengan key
 `topic:<chat_id>:<thread_id|general>` berisi `main_url`, `outro_url`,
-`used_files`, `awaiting_field`, `awaiting_count`, `reminder`,
+`used_files`, `awaiting_utama`, `awaiting_outro`, `awaiting_count`, `reminder`,
 `last_generated_date`, dan `today_count`; menyimpan folder Video Utama
 baru mereset `used_files`.
 
@@ -169,17 +170,20 @@ normal, sedangkan perintah yang membutuhkan KV membalas peringatan
 jelas; webhook selalu dibalas HTTP 200 agar antrean Telegram tidak
 macet.
 
-Bot membalas "⏳ Permintaan diterima! Sedang menyiapkan server untuk
-membuat N video...", lalu satu pesan status progres di topik yang sama
+Bot membalas "⏳ Permintaan diterima! Render N video sedang berjalan di
+GitHub Actions...", lalu satu pesan status progres di topik yang sama
 diperbarui langsung mengikuti tahapan proses (mengunduh bahan, jumlah
-stok klip outro ditemukan, merender, mengunggah, selesai) lengkap dengan
-status "mengirim video..." saat unggahan berlangsung. Hasil render
-dikirim balik ke topik yang sama dengan caption bukti durasi, mis.
-`Durasi: 12.0s -> 15.0s`. Bila topik belum menyimpan link dan secret
-default juga kosong, bot mengirim pesan error agar link folder dikirim
-ke topik itu terlebih dahulu. Pesan teks biasa tanpa link Drive
-diabaikan (kecuali `/start` untuk panduan), dan file video yang
-dikirim langsung ke chat dibalas panduan singkat tanpa diproses.
+stok video utama belum terpakai, merender per video, mengunggah,
+selesai) lengkap dengan status "mengirim video..." saat unggahan
+berlangsung. Hasil render dikirim balik ke topik yang sama dengan
+caption bukti durasi, mis. `Durasi: 12.0s -> 15.0s`. Bila dispatch ke
+GitHub gagal, bot mengirim detail error HTTP GitHub ke topik dan
+produksi hari itu tidak tercatat. Pengiriman ke topik memakai
+`message_thread_id` hanya untuk topik forum selain General; bila
+Telegram menolak topik ("message thread not found"), pesan/video
+dikirim ulang tanpa `message_thread_id`. Pesan teks biasa tanpa link
+Drive diabaikan (kecuali `/start` untuk panduan), dan file video yang
+dikirim langsung ke chat tidak diproses sama sekali.
 
 ## Perilaku render
 
@@ -203,7 +207,8 @@ dikirim langsung ke chat dibalas panduan singkat tanpa diproses.
   `count` video belum terpakai (atau sebanyak stok yang tersedia bila
   kurang, dengan peringatan sisa stok; berhenti dengan pesan jelas
   bila stok 0). Setiap video yang selesai terkirim dilaporkan ke
-  Worker lewat `POST /mark-used` agar `used_files` di KV ter-update
+  Worker lewat `POST /mark-used` (header
+  `Authorization: Bearer <MARK_USED_SECRET>`) agar `used_files` di KV ter-update
   dan file yang sama tidak terpakai ulang di batch berikutnya. Pesan
   status progres diperbarui per video (`idx/total`) dan ditutup
   ringkasan selesai beserta sisa stok.

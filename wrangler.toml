@@ -24,7 +24,7 @@
 
 name = "tele-stitcher-bridge"
 main = "worker/index.js"
-compatibility_date = "2024-11-01"
+compatibility_date = "2024-12-01"
 
 [vars]
 GITHUB_OWNER = "alesha123-alt"
