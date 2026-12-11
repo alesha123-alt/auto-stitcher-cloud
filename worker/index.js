@@ -282,14 +282,26 @@ function recordProduction(state, count) {
   }
 }
 
+// Nilai env dari dashboard/secret kadang membawa spasi atau newline
+// tersembunyi (hasil copy-paste); trim agar URL dan header
+// Authorization tidak gagal karenanya.
+function githubConfig(env) {
+  return {
+    owner: (env.GITHUB_OWNER || "").trim(),
+    repo: (env.GITHUB_REPO || "").trim(),
+    pat: (env.GITHUB_PAT || "").trim(),
+  };
+}
+
 async function dispatchRenderBatch(env, clientPayload) {
+  const { owner, repo, pat } = githubConfig(env);
   try {
     const response = await fetch(
-      `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
+      `https://api.github.com/repos/${owner}/${repo}/dispatches`,
       {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${env.GITHUB_PAT}`,
+          Authorization: `Bearer ${pat}`,
           Accept: "application/vnd.github+json",
           "User-Agent": "Telegram-Auto-Stitcher-Worker",
           "Content-Type": "application/json",
@@ -643,7 +655,8 @@ async function handleTelegramUpdate(request, env) {
           : null;
 
         const dispatchBatch = async (count) => {
-          if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_PAT) {
+          const gh = githubConfig(env);
+          if (!gh.owner || !gh.repo || !gh.pat) {
             countState.awaiting_count = true;
             await writeTopicState(env, key, countState);
             await sendTelegramMessage(
@@ -688,7 +701,7 @@ async function handleTelegramUpdate(request, env) {
               chatId,
               `❌ Auto-Stitcher: gagal memicu render di GitHub Actions ` +
                 `(HTTP ${result.status}). Detail: ` +
-                `${String(result.detail || "").slice(0, 300) || "(tanpa detail)"}\n` +
+                `${String(result.detail || "").trim().slice(0, 300) || "(tanpa detail)"}\n` +
                 `Produksi belum tercatat; ketik buatkan video untuk mencoba lagi.`,
               threadId
             );
