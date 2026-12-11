@@ -28,8 +28,6 @@
 //   MARK_USED_SECRET    secret endpoint POST /mark-used (sinkronisasi
 //                       used_files dari GitHub Actions)
 
-const DRIVE_LINK_REGEX = /(?:https?:\/\/)?drive\.google\.com\/[^\s]+/;
-
 async function sendTelegramMessage(env, chatId, text, threadId) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
   const payload = { chat_id: chatId, text };
@@ -81,10 +79,6 @@ function extractDriveLinks(text) {
     if (!links.includes(url)) links.push(url);
   }
   return links;
-}
-
-function extractDriveLink(text) {
-  return extractDriveLinks(text)[0] || null;
 }
 
 const KV_MISSING_WARNING =
@@ -286,8 +280,7 @@ const USAGE_TEXT = [
   "",
   "2️⃣ Ketik 'buatkan video' lalu balas dengan jumlah video (1-30)",
   "    untuk mulai produksi dari folder topik ini.",
-  "    Tulis caption pada video bila ingin memakai teks hook;",
-  "    tanpa caption, video diproses bersih tanpa teks. Selama render,",
+  "    Video diproses bersih tanpa teks tambahan. Selama render,",
   "    pesan status progres akan diperbarui langsung di topik ini.",
   "",
   "Catatan: file video yang dikirim langsung ke chat tidak diproses;",

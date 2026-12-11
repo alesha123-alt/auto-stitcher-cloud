@@ -1,0 +1,43 @@
+# Konfigurasi permanen Cloudflare Worker Auto-Stitcher.
+# File ini di ROOT repo agar Cloudflare Workers Builds (integrasi Git)
+# dan `npx wrangler deploy` dari root menemukan konfigurasi yang sama:
+# binding KV, vars, dan cron di bawah tidak akan tertimpa konfigurasi
+# dashboard saat auto-deploy.
+#
+# JANGAN tulis secret/token apa pun di file ini (repo bersifat publik).
+# Secret dipasang terpisah dan tidak tertimpa deploy:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#     (sangat disarankan; nilai yang sama dipasang sebagai secret_token
+#      saat memanggil setWebhook Telegram)
+#   npx wrangler secret put GITHUB_PAT
+#   npx wrangler secret put MARK_USED_SECRET
+#     (nilai sama dengan secret MARK_USED_SECRET di GitHub Actions,
+#      untuk endpoint POST /mark-used)
+#
+# KV untuk state topik (binding OUTRO_STORE):
+#   npx wrangler kv namespace create OUTRO_STORE
+# lalu ganti TEMPEL_ID_KV_ANDA di bawah dengan id namespace hasilnya.
+#
+# Workers Builds: root directory = root repo, deploy command =
+# `npx wrangler deploy`.
+
+name = "tele-stitcher-bridge"
+main = "worker/index.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+GITHUB_OWNER = "alesha123-alt"
+GITHUB_REPO = "auto-stitcher-cloud"
+# Username bot tanpa @ (mis. "namabot"). Opsional: bila diisi, perintah
+# berakhiran @botlain di grup diabaikan; kosongkan untuk menerima semua.
+BOT_USERNAME = ""
+
+[[kv_namespaces]]
+binding = "OUTRO_STORE"
+id = "TEMPEL_ID_KV_ANDA"
+
+# Pengingat produksi harian (cron UTC; WIB = UTC+7):
+# 0 22 UTC = 05.00 WIB, 0 5 UTC = 12.00 WIB, 0 12 UTC = 19.00 WIB.
+[triggers]
+crons = ["0 22 * * *", "0 5 * * *", "0 12 * * *"]

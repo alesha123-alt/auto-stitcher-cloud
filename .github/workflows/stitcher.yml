@@ -12,7 +12,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Instal FFmpeg dan font DejaVu
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Siapkan Python
         uses: actions/setup-python@v5
@@ -26,13 +26,12 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MAIN_URL: ${{ github.event.client_payload.main_url }}
-          OUTRO_URL: ${{ github.event.client_payload.outro_url || github.event.client_payload.outro_drive_url || secrets.OUTRO_DRIVE_URL }}
+          OUTRO_URL: ${{ github.event.client_payload.outro_url }}
           COUNT: ${{ github.event.client_payload.count || '1' }}
           USED_FILES: ${{ toJSON(github.event.client_payload.used_files) }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
           TOPIC_KEY: ${{ github.event.client_payload.topic_key }}
-          HOOK_TEXT: ${{ github.event.client_payload.hook_text }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           MARK_USED_SECRET: ${{ secrets.MARK_USED_SECRET }}
         run: |

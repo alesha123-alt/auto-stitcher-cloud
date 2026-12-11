@@ -28,7 +28,7 @@ sama. File video yang dikirim langsung ke chat tidak diproses.
 | `scripts/process_videos.py` | Pipeline utama: unduh Drive, render ffmpeg, kirim ke Telegram |
 | `.github/workflows/stitcher.yml` | Workflow GitHub Actions, dipicu `repository_dispatch` tipe `render_batch` |
 | `worker/index.js` | Cloudflare Worker penerima webhook Telegram |
-| `worker/wrangler.toml` | Konfigurasi deploy Worker |
+| `wrangler.toml` | Konfigurasi permanen Worker di root repo (binding KV, vars, cron) untuk Workers Builds & `wrangler deploy` |
 
 ## Persiapan
 
@@ -51,15 +51,14 @@ tambahkan:
 | Secret | Isi |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Token bot Telegram (dari @BotFather) |
-| `OUTRO_DRIVE_URL` | (Opsional) Link folder outro default, dipakai hanya bila payload tidak membawa `outro_url` |
 | `WORKER_URL` | URL Worker (mis. `https://tele-stitcher-bridge.<subdomain>.workers.dev`), tujuan sinkronisasi `used_files` |
 | `MARK_USED_SECRET` | Secret bersama endpoint `POST /mark-used`; nilainya sama dengan secret Worker |
 
 Data per-batch (`chat_id`, `thread_id`, `topic_key`, `count`,
 `used_files`, `main_url`, `outro_url`) dikirim lewat `client_payload`
-dari Worker, bukan dari secrets. Chat ID, topic key, dan link folder
-di-mask di log workflow agar tidak tampil di log publik. Workflow tidak
-lagi memakai `FILE_ID`.
+dari Worker, bukan dari secrets — inilah satu-satunya kontrak payload
+antara Worker, workflow, dan skrip Python. Chat ID, topic key, dan
+link folder di-mask di log workflow agar tidak tampil di log publik.
 
 ### 3. Cloudflare Worker
 
@@ -76,12 +75,17 @@ Worker membutuhkan variabel/secrets berikut:
 | `MARK_USED_SECRET` | secret | Secret endpoint `POST /mark-used`; samakan dengan secret GitHub `MARK_USED_SECRET` |
 | `OUTRO_STORE` | KV binding | KV namespace penyimpan state JSON per topik, key `topic:chat_id:thread_id` (`general` untuk chat tanpa topik) |
 
-Buat KV namespace-nya, isi `id`-nya di `worker/wrangler.toml`, lalu deploy:
+Konfigurasi permanen Worker (binding KV `OUTRO_STORE`, vars
+`GITHUB_OWNER`/`GITHUB_REPO`, dan tiga cron pengingat) dikunci di
+`wrangler.toml` pada **root repo**, sehingga Cloudflare Workers Builds
+(root directory = root repo, deploy command `npx wrangler deploy`)
+dan deploy manual memakai konfigurasi yang sama dan tidak tertimpa
+pengaturan dashboard. Secret tidak pernah ditulis di file itu.
+Buat KV namespace-nya, isi `id`-nya di `wrangler.toml` root, lalu deploy:
 
 ```bash
-cd worker
 npx wrangler kv namespace create OUTRO_STORE
-# ganti REPLACE_WITH_KV_NAMESPACE_ID di wrangler.toml dengan id hasilnya
+# ganti TEMPEL_ID_KV_ANDA di wrangler.toml dengan id hasilnya
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_PAT
@@ -183,10 +187,6 @@ dikirim langsung ke chat dibalas panduan singkat tanpa diproses.
 - Video dinormalisasi ke 1080×1920 (`scale` Lanczos + `crop`), 30 fps,
   `yuv420p`; audio stereo 44100 Hz. Video tanpa trek audio diberi trek
   hening agar penggabungan tidak error.
-- Hook text dibungkus maks. 24 karakter/baris dan ditempel di bagian atas
-  klip utama dengan kotak latar semi-transparan. Teks diberikan ke
-  `drawtext` lewat `textfile` + `expansion=none` agar karakter khusus
-  (`\`, `:`, `'`, `%`) tampil persis dan tidak merusak filtergraph.
 - Metadata lama dibuang (`-map_metadata -1`); output MP4 H.264 High
   Profile level 4.2, preset `medium`, CRF 18 + AAC 192k dengan
   `+faststart`, dikirim via `sendVideo` dengan `width=1080`,

@@ -20,7 +20,6 @@ Environment variables:
                       atau "general" berarti tanpa topik
   MAIN_URL            (wajib)  link folder Google Drive video utama
   OUTRO_URL           (wajib)  link folder Google Drive klip outro
-                      (fallback: OUTRO_DRIVE_URL)
   COUNT               (opsional, default 1) jumlah video, bilangan
                       bulat 1..30
   USED_FILES          (opsional) JSON array nama/path file video utama
@@ -29,8 +28,6 @@ Environment variables:
                       used_files, mis. "topic:-100xxx:123"
   WORKER_URL          (opsional) URL Worker untuk POST /mark-used
   MARK_USED_SECRET    (opsional) secret header X-Mark-Used-Secret
-  HOOK_TEXT           (opsional) teks hook; ditempel hanya pada klip
-                      utama bila terisi, dilewati bila kosong
 """
 
 import json
@@ -39,7 +36,6 @@ import random
 import shutil
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import gdown
@@ -52,20 +48,13 @@ import requests
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 THREAD_ID_RAW = os.environ.get("THREAD_ID", "").strip()
-MAIN_URL = (
-    os.environ.get("MAIN_URL", "").strip()
-    or os.environ.get("MAIN_DRIVE_URL", "").strip()
-)
-OUTRO_URL = (
-    os.environ.get("OUTRO_URL", "").strip()
-    or os.environ.get("OUTRO_DRIVE_URL", "").strip()
-)
+MAIN_URL = os.environ.get("MAIN_URL", "").strip()
+OUTRO_URL = os.environ.get("OUTRO_URL", "").strip()
 COUNT_RAW = os.environ.get("COUNT", "1").strip()
 USED_FILES_RAW = os.environ.get("USED_FILES", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
 MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
-HOOK_TEXT = os.environ.get("HOOK_TEXT", "").strip()
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 
@@ -89,8 +78,6 @@ OUTRO_CLIP_SECONDS = 3.0
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 TARGET_FPS = 30
-FONT_FILE = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-HOOK_MAX_CHARS_PER_LINE = 24
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -448,73 +435,6 @@ def has_audio_stream(video_path):
 
 
 # ---------------------------------------------------------------------------
-# Hook text (drawtext)
-# ---------------------------------------------------------------------------
-
-def wrap_text(text, max_chars=HOOK_MAX_CHARS_PER_LINE):
-    """Bungkus teks otomatis, maksimal `max_chars` karakter per baris."""
-    lines = []
-    for paragraph in text.splitlines():
-        paragraph = paragraph.strip()
-        if not paragraph:
-            continue
-        lines.extend(
-            textwrap.wrap(
-                paragraph,
-                width=max_chars,
-                break_long_words=True,
-                break_on_hyphens=False,
-            )
-        )
-    return "\n".join(lines)
-
-
-def write_hook_textfile(hook_text, directory):
-    """
-    Tulis hook text yang sudah dibungkus ke file teks sementara.
-
-    Teks diberikan ke drawtext lewat opsi textfile (bukan text= inline)
-    karena escape inline untuk karakter khusus (\\, :, ', %) terbukti
-    rapuh di ffmpeg: \\' di dalam text='...' membuat filtergraph gagal
-    diparse, dan teknik tutup-buka kutip menghilangkan tanda petik dari
-    hasil render. Lewat textfile, seluruh karakter khusus tampil persis
-    seperti aslinya (terverifikasi visual), dan opsi expansion=none
-    membuat % diperlakukan literal, bukan sebagai ekspansi drawtext.
-    """
-    import tempfile
-
-    handle = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        suffix=".txt",
-        prefix="hook_",
-        dir=str(directory),
-        delete=False,
-    )
-    try:
-        handle.write(wrap_text(hook_text))
-    finally:
-        handle.close()
-    return Path(handle.name)
-
-
-def build_drawtext_filter(hook_textfile):
-    # Path textfile dibuat oleh kita sendiri (tanpa karakter khusus);
-    # kutip tunggal tetap di-escape untuk keamanan filtergraph.
-    safe_path = str(hook_textfile).replace("'", "'\\''")
-    return (
-        f"drawtext=fontfile='{FONT_FILE}'"
-        f":textfile='{safe_path}'"
-        f":expansion=none"
-        f":fontcolor=white"
-        f":fontsize=58"
-        f":line_spacing=12"
-        f":box=1:boxcolor=black@0.65:boxborderw=24"
-        f":x=(w-text_w)/2:y=h*0.18"
-    )
-
-
-# ---------------------------------------------------------------------------
 # Render satu pasangan video
 # ---------------------------------------------------------------------------
 
@@ -548,7 +468,6 @@ def process_one_video(
     main_path,
     outro_path,
     output_path,
-    hook_text="",
     crf=18,
     preset="medium",
     audio_bitrate="192k",
@@ -577,17 +496,9 @@ def process_one_video(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    hook_textfile = None
-    main_video_filter = VIDEO_NORMALIZE
-    if hook_text:
-        hook_textfile = write_hook_textfile(hook_text, output_path.parent)
-        main_video_filter = (
-            f"{main_video_filter},{build_drawtext_filter(hook_textfile)}"
-        )
-
     filter_complex = ";".join(
         [
-            f"[0:v]{main_video_filter}[v0]",
+            f"[0:v]{VIDEO_NORMALIZE}[v0]",
             f"[1:v]{VIDEO_NORMALIZE}[v1]",
             build_audio_filter(0, main_has_audio, main_duration, "a0"),
             build_audio_filter(1, outro_has_audio, clip_seconds, "a1"),
@@ -619,11 +530,7 @@ def process_one_video(
         str(output_path),
     ]
 
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    finally:
-        if hook_textfile is not None:
-            hook_textfile.unlink(missing_ok=True)
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise RuntimeError(
@@ -647,7 +554,6 @@ def render_with_size_guard(
     main_path,
     outro_path,
     output_path,
-    hook_text="",
     status_id=None,
     progress_label="1/1",
 ):
@@ -671,7 +577,6 @@ def render_with_size_guard(
             main_path,
             outro_path,
             output_path,
-            hook_text=hook_text,
             **quality,
         )
         size = Path(output_path).stat().st_size
@@ -805,8 +710,7 @@ def main():
         output_path = OUTPUT_DIR / f"{main_path.stem}_stitched_{idx}.mp4"
         print(
             f"[render] {progress_label} {main_path.name} + outro "
-            f"{outro_path.name} -> {output_path.name} "
-            f"({'dengan' if HOOK_TEXT else 'tanpa'} teks hook)",
+            f"{outro_path.name} -> {output_path.name}",
             flush=True,
         )
         try:
@@ -819,7 +723,6 @@ def main():
                 main_path,
                 outro_path,
                 output_path,
-                hook_text=HOOK_TEXT,
                 status_id=status_id,
                 progress_label=progress_label,
             )
