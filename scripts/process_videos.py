@@ -47,6 +47,7 @@ import random
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -70,6 +71,8 @@ LAST_OUTRO_DURATION_RAW = os.environ.get("LAST_OUTRO_DURATION", "").strip()
 OUTRO_MIN_RAW = os.environ.get("OUTRO_MIN_SECONDS", "").strip()
 OUTRO_MAX_RAW = os.environ.get("OUTRO_MAX_SECONDS", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
+REQUESTED_AT_RAW = os.environ.get("REQUESTED_AT", "").strip()
+SCRIPT_STARTED_AT = time.time()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
 MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
 
@@ -608,6 +611,25 @@ def parse_used_files():
         return set()
     return {str(item) for item in parsed}
 
+
+def format_process_duration():
+    """
+    Durasi total sejak perintah diterima Worker (REQUESTED_AT epoch
+    ms) sampai batch selesai, termasuk antre + setup GitHub
+    Actions. Tanpa REQUESTED_AT, dihitung sejak skrip mulai.
+    """
+    started = SCRIPT_STARTED_AT
+    try:
+        requested_ms = int(REQUESTED_AT_RAW)
+        if requested_ms > 0:
+            started = requested_ms / 1000
+    except (TypeError, ValueError):
+        pass
+    total = max(0, int(round(time.time() - started)))
+    minutes, seconds = divmod(total, 60)
+    if minutes:
+        return f"{minutes} menit {seconds} detik"
+    return f"{seconds} detik"
 
 def fetch_used_files():
     """
@@ -1176,6 +1198,7 @@ def main():
     sisa_stok = len(unused_videos) - len(newly_used)
     final_lines = [
         f"✅ Selesai! {len(newly_used)} video berhasil dibuat.",
+        f"⏱️ Durasi proses: {format_process_duration()}.",
         f"📦 Sisa stok video utama belum terpakai: {sisa_stok} video.",
     ]
     if failures:

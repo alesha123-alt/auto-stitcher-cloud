@@ -54,6 +54,7 @@ jobs:
           LAST_OUTRO_START: ${{ github.event.client_payload.meta.last_outro_start }}
           LAST_OUTRO_DURATION: ${{ github.event.client_payload.meta.last_outro_duration }}
           OUTRO_MIN_SECONDS: ${{ github.event.client_payload.meta.outro_min_seconds }}
+          REQUESTED_AT: ${{ github.event.client_payload.meta.requested_at }}
           OUTRO_MAX_SECONDS: ${{ github.event.client_payload.meta.outro_max_seconds }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}

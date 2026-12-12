@@ -519,6 +519,9 @@ async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) 
           : String(state.last_outro_duration),
       outro_min_seconds: String(range.min),
       outro_max_seconds: String(range.max),
+      // Waktu perintah diterima; Python memakainya untuk melaporkan
+      // durasi proses total di ringkasan akhir.
+      requested_at: String(Date.now()),
     },
   });
   if (!result.ok) {
