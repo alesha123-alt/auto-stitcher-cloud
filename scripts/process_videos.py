@@ -348,7 +348,33 @@ def send_telegram_video(video_path, caption=None, duration=None):
                 timeout=600,
             )
 
-    response = _post_video(data)
+    # Percobaan ulang untuk kegagalan sesaat (jaringan, HTTP 429/5xx)
+    # agar satu gangguan kecil tidak mengurangi jumlah video terkirim.
+    response = None
+    last_exc = None
+    for attempt in range(1, 4):
+        try:
+            response = _post_video(data)
+            last_exc = None
+        except requests.RequestException as exc:
+            last_exc = exc
+            response = None
+        if response is not None and response.status_code not in (429,) \
+                and response.status_code < 500:
+            break
+        if attempt < 3:
+            wait = 5 * attempt
+            print(
+                f"[telegram] sendVideo percobaan {attempt} gagal "
+                f"({last_exc or ('HTTP ' + str(response.status_code))}); "
+                f"coba lagi dalam {wait} detik.",
+                flush=True,
+            )
+            time.sleep(wait)
+    if response is None:
+        raise RuntimeError(
+            f"sendVideo gagal untuk {Path(video_path).name}: {last_exc}"
+        )
     if "message_thread_id" in data and _thread_not_found(response):
         print(
             "[telegram] sendVideo: topik ditolak, kirim ulang tanpa "
@@ -1218,8 +1244,11 @@ def main():
             "belum ter-update."
         )
     final_text = "\n".join(final_lines)
-    if not edit_status(status_id, final_text):
-        send_telegram_message(final_text)
+    # Edit pesan progres menjadi ringkasan, DAN kirim ringkasan
+    # sebagai pesan baru di bawah video-video hasil agar langsung
+    # terlihat tanpa menggulir ke atas.
+    edit_status(status_id, final_text)
+    send_telegram_message(final_text)
 
 
 if __name__ == "__main__":
