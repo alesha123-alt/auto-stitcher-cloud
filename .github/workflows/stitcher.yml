@@ -51,11 +51,11 @@ jobs:
           OUTRO_URL: ${{ github.event.client_payload.outro_url }}
           COUNT: ${{ github.event.client_payload.count || '1' }}
           USED_FILES: ${{ toJSON(github.event.client_payload.used_files) }}
-          LAST_OUTRO_ID: ${{ github.event.client_payload.last_outro_id }}
-          LAST_OUTRO_START: ${{ github.event.client_payload.last_outro_start }}
-          LAST_OUTRO_DURATION: ${{ github.event.client_payload.last_outro_duration }}
-          OUTRO_MIN_SECONDS: ${{ github.event.client_payload.outro_min_seconds }}
-          OUTRO_MAX_SECONDS: ${{ github.event.client_payload.outro_max_seconds }}
+          LAST_OUTRO_ID: ${{ github.event.client_payload.meta.last_outro_id }}
+          LAST_OUTRO_START: ${{ github.event.client_payload.meta.last_outro_start }}
+          LAST_OUTRO_DURATION: ${{ github.event.client_payload.meta.last_outro_duration }}
+          OUTRO_MIN_SECONDS: ${{ github.event.client_payload.meta.outro_min_seconds }}
+          OUTRO_MAX_SECONDS: ${{ github.event.client_payload.meta.outro_max_seconds }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}
           TOPIC_KEY: ${{ github.event.client_payload.topic_key }}

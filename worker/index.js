@@ -493,6 +493,9 @@ async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) 
   state.rendering_until = Date.now() + 25 * 60 * 1000;
   await writeTopicState(env, key, state);
   const range = outroRange(env, state);
+  // GitHub repository_dispatch membatasi client_payload maksimal
+  // 10 properti tingkat atas (HTTP 422 bila lebih), jadi field
+  // kecil dikelompokkan dalam satu objek "meta" (total 8 properti).
   const result = await dispatchRenderBatch(env, {
     chat_id: String(chatId),
     thread_id: threadId ? String(threadId) : "",
@@ -501,18 +504,20 @@ async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) 
     used_files: state.used_files,
     main_url: state.main_url || "",
     outro_url: state.outro_url || "",
-    last_outro_id: state.last_outro_id || "",
-    last_outro_start:
-      state.last_outro_start === null || state.last_outro_start === undefined
-        ? ""
-        : String(state.last_outro_start),
-    last_outro_duration:
-      state.last_outro_duration === null ||
-      state.last_outro_duration === undefined
-        ? ""
-        : String(state.last_outro_duration),
-    outro_min_seconds: String(range.min),
-    outro_max_seconds: String(range.max),
+    meta: {
+      last_outro_id: state.last_outro_id || "",
+      last_outro_start:
+        state.last_outro_start === null || state.last_outro_start === undefined
+          ? ""
+          : String(state.last_outro_start),
+      last_outro_duration:
+        state.last_outro_duration === null ||
+        state.last_outro_duration === undefined
+          ? ""
+          : String(state.last_outro_duration),
+      outro_min_seconds: String(range.min),
+      outro_max_seconds: String(range.max),
+    },
   });
   if (!result.ok) {
     console.error(
