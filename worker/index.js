@@ -318,8 +318,58 @@ function parseTopicState(raw) {
   return state;
 }
 
+// Indeks daftar key topik. Cron terjadwal membaca indeks ini
+// (1 read) alih-alih KV list setiap 5 menit: jatah list gratis
+// hanya 1.000/hari se-akun, sedangkan read 100.000/hari.
+const TOPIC_INDEX_KEY = "meta:topic_index";
+
+async function readTopicIndex(env) {
+  try {
+    const raw = await env.OUTRO_STORE.get(TOPIC_INDEX_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed)
+      ? parsed.filter((k) => typeof k === "string" && k.startsWith("topic:"))
+      : null;
+  } catch (err) {
+    console.error("Gagal membaca indeks topik:", err);
+    return null;
+  }
+}
+
 async function writeTopicState(env, key, state) {
   await env.OUTRO_STORE.put(key, JSON.stringify(state));
+  // Pastikan key tercatat di indeks (tulis hanya bila topik baru).
+  try {
+    const index = await readTopicIndex(env);
+    if (index && !index.includes(key)) {
+      index.push(key);
+      await env.OUTRO_STORE.put(TOPIC_INDEX_KEY, JSON.stringify(index));
+    }
+  } catch (err) {
+    console.error("Gagal memperbarui indeks topik:", err);
+  }
+}
+
+async function listTopicKeys(env) {
+  const index = await readTopicIndex(env);
+  if (index) return index;
+  // Bootstrap sekali: indeks belum ada, ambil lewat list lalu simpan.
+  const keys = [];
+  let cursor;
+  do {
+    const page = await env.OUTRO_STORE.list({
+      prefix: "topic:",
+      ...(cursor ? { cursor } : {}),
+    });
+    for (const entry of page.keys || []) keys.push(entry.name);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  try {
+    await env.OUTRO_STORE.put(TOPIC_INDEX_KEY, JSON.stringify(keys));
+  } catch (err) {
+    console.error("Gagal menyimpan indeks topik:", err);
+  }
+  return keys;
 }
 
 async function readTopicState(env, chatId, threadId) {
@@ -1357,13 +1407,10 @@ async function handleScheduledTasks(env) {
   const reminderSlot =
     minuteWIB < 5 && [5, 12, 19].includes(hourWIB);
   const message = reminderMessageForHour(hourWIB);
-  let cursor;
-  do {
-    const page = await env.OUTRO_STORE.list({
-      prefix: "topic:",
-      ...(cursor ? { cursor } : {}),
-    });
-    for (const entry of page.keys || []) {
+  const topicKeys = await listTopicKeys(env);
+  for (const entryName of topicKeys) {
+    const entry = { name: entryName };
+    {
       const parts = entry.name.split(":");
       if (parts.length < 3) continue;
       const chatId = Number.isFinite(Number(parts[1]))
@@ -1434,8 +1481,7 @@ async function handleScheduledTasks(env) {
       if (state.last_generated_date === today) continue;
       await sendTelegramMessage(env, chatId, message, threadId);
     }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+  }
 }
 
 function jsonResponse(body, status = 200) {
