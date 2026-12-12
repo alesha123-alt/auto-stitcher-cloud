@@ -609,6 +609,47 @@ def parse_used_files():
     return {str(item) for item in parsed}
 
 
+def fetch_used_files():
+    """
+    Ambil daftar file terpakai dari Worker (POST /used-files).
+
+    Daftar ini sengaja tidak lagi dikirim lewat client_payload
+    dispatch: panjangnya tumbuh tanpa batas dan bisa menabrak
+    batas ukuran payload GitHub. Bila Worker tidak terkonfigurasi,
+    jatuh ke env USED_FILES (kompatibilitas lama). Bila Worker
+    terkonfigurasi tetapi pengambilan gagal, batch dibatalkan —
+    melanjutkan tanpa daftar terpakai berisiko mengambil stok
+    yang sama dua kali.
+    """
+    if not WORKER_URL or not TOPIC_KEY:
+        return parse_used_files()
+    headers = {"Content-Type": "application/json"}
+    if MARK_USED_SECRET:
+        headers["Authorization"] = f"Bearer {MARK_USED_SECRET}"
+    try:
+        response = requests.post(
+            f"{WORKER_URL.rstrip('/')}/used-files",
+            json={"topic_key": TOPIC_KEY},
+            headers=headers,
+            timeout=30,
+        )
+        data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        fail_with_telegram(
+            "Gagal mengambil daftar stok terpakai dari Worker "
+            f"({exc}). Batch dibatalkan agar tidak ada video yang "
+            "terambil dua kali; coba lagi beberapa saat."
+        )
+    if response.status_code != 200 or not isinstance(data.get("used_files"), list):
+        fail_with_telegram(
+            "Gagal mengambil daftar stok terpakai dari Worker "
+            f"(HTTP {response.status_code}). Batch dibatalkan agar "
+            "tidak ada video yang terambil dua kali; coba lagi "
+            "beberapa saat."
+        )
+    return {str(item) for item in data["used_files"]}
+
+
 def file_id_for(path, root):
     """ID stabil file relatif terhadap root unduhan, mis. 'sub/clip.mp4'."""
     return Path(path).relative_to(root).as_posix()
@@ -920,7 +961,7 @@ def validate_required_env():
 def main():
     validate_required_env()
     count = parse_count()
-    used_files = parse_used_files()
+    used_files = fetch_used_files()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 

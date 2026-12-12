@@ -494,14 +494,16 @@ async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) 
   await writeTopicState(env, key, state);
   const range = outroRange(env, state);
   // GitHub repository_dispatch membatasi client_payload maksimal
-  // 10 properti tingkat atas (HTTP 422 bila lebih), jadi field
-  // kecil dikelompokkan dalam satu objek "meta" (total 8 properti).
+  // 10 properti tingkat atas dan total ukuran kiriman (HTTP 422
+  // bila lebih), jadi field kecil dikelompokkan dalam satu objek
+  // "meta" (total 7 properti) dan daftar used_files TIDAK ikut
+  // dikirim — Python mengambilnya dari endpoint /used-files,
+  // karena daftar itu tumbuh tanpa batas seiring produksi.
   const result = await dispatchRenderBatch(env, {
     chat_id: String(chatId),
     thread_id: threadId ? String(threadId) : "",
     topic_key: key,
     count: String(count),
-    used_files: state.used_files,
     main_url: state.main_url || "",
     outro_url: state.outro_url || "",
     meta: {
@@ -1440,6 +1442,42 @@ function jsonResponse(body, status = 200) {
   });
 }
 
+// Daftar file terpakai topik untuk Python di GitHub Actions.
+// Dipisah dari client_payload dispatch agar ukuran payload tetap
+// kecil berapa pun panjang daftarnya. Auth sama dengan /mark-used.
+async function handleUsedFiles(request, env) {
+  if (!env.OUTRO_STORE) {
+    return jsonResponse({ ok: false, error: "OUTRO_STORE belum terpasang" }, 503);
+  }
+  if (!env.MARK_USED_SECRET) {
+    return jsonResponse(
+      { ok: false, error: "MARK_USED_SECRET belum dipasang di Worker" },
+      503
+    );
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerSecret = authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  const providedSecret =
+    bearerSecret || request.headers.get("X-Mark-Used-Secret") || "";
+  if (!timingSafeEqual(providedSecret, env.MARK_USED_SECRET)) {
+    return jsonResponse({ ok: false, error: "secret tidak valid" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "body bukan JSON valid" }, 400);
+  }
+  const topicKeyValue = body && body.topic_key;
+  if (typeof topicKeyValue !== "string" || !topicKeyValue.startsWith("topic:")) {
+    return jsonResponse({ ok: false, error: "topic_key tidak valid" }, 400);
+  }
+  const state = parseTopicState(await env.OUTRO_STORE.get(topicKeyValue));
+  return jsonResponse({ ok: true, used_files: state.used_files });
+}
+
 async function handleMarkUsed(request, env) {
   if (!env.OUTRO_STORE) {
     return jsonResponse({ ok: false, error: "OUTRO_STORE belum terpasang" }, 503);
@@ -1527,6 +1565,14 @@ export default {
     }
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
+    }
+    if (pathname === "/used-files") {
+      try {
+        return await handleUsedFiles(request, env);
+      } catch (err) {
+        console.error("Used-files error:", err);
+        return jsonResponse({ ok: false, error: "error internal" }, 500);
+      }
     }
     if (pathname === "/mark-used") {
       try {

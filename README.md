@@ -55,13 +55,18 @@ tambahkan:
 | `MARK_USED_SECRET` | Secret bersama endpoint `POST /mark-used`; nilainya sama dengan secret Worker |
 
 Data per-batch (`chat_id`, `thread_id`, `topic_key`, `count`,
-`used_files`, `main_url`, `outro_url`, dan objek `meta` berisi
+`main_url`, `outro_url`, dan objek `meta` berisi
 `last_outro_id`, `last_outro_start`, `last_outro_duration`,
 `outro_min_seconds`, `outro_max_seconds`) dikirim lewat
 `client_payload` dari Worker, bukan dari secrets — inilah satu-satunya
 kontrak payload antara Worker, workflow, dan skrip Python. Field
 kecil dikelompokkan dalam `meta` karena GitHub membatasi
-`client_payload` maksimal 10 properti tingkat atas (HTTP 422). Chat ID, topic key, dan
+`client_payload` maksimal 10 properti tingkat atas (HTTP 422).
+Daftar `used_files` tidak ikut dikirim lewat payload (panjangnya
+tumbuh tanpa batas dan bisa menabrak batas ukuran kiriman);
+skrip Python mengambilnya dari endpoint Worker `POST /used-files`
+dengan secret yang sama seperti `/mark-used`, dan membatalkan
+batch bila pengambilan gagal agar tidak ada stok terambil dua kali. Chat ID, topic key, dan
 link folder di-mask di log workflow agar tidak tampil di log publik.
 
 ### 3. Cloudflare Worker

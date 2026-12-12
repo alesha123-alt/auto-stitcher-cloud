@@ -50,7 +50,6 @@ jobs:
           MAIN_URL: ${{ github.event.client_payload.main_url }}
           OUTRO_URL: ${{ github.event.client_payload.outro_url }}
           COUNT: ${{ github.event.client_payload.count || '1' }}
-          USED_FILES: ${{ toJSON(github.event.client_payload.used_files) }}
           LAST_OUTRO_ID: ${{ github.event.client_payload.meta.last_outro_id }}
           LAST_OUTRO_START: ${{ github.event.client_payload.meta.last_outro_start }}
           LAST_OUTRO_DURATION: ${{ github.event.client_payload.meta.last_outro_duration }}
