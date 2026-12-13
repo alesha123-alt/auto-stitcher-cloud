@@ -226,6 +226,9 @@ function defaultTopicState() {
     schedule_last_run_date: null,
     // Batas waktu render berjalan (epoch ms); 0 = tidak ada render.
     rendering_until: 0,
+    // Kode akun untuk nama file hasil render, mis. "INF-A"
+    // (null = nama file bawaan). Diatur per topik dengan /kode.
+    file_code: null,
   };
 }
 
@@ -304,6 +307,12 @@ function parseTopicState(raw) {
         }
         if (typeof parsed.schedule_last_run_date === "string") {
           state.schedule_last_run_date = parsed.schedule_last_run_date;
+        }
+        if (
+          typeof parsed.file_code === "string" &&
+          /^[A-Za-z0-9][A-Za-z0-9-]{0,19}$/.test(parsed.file_code)
+        ) {
+          state.file_code = parsed.file_code.toUpperCase();
         }
         return state;
       }
@@ -572,6 +581,9 @@ async function dispatchTopicBatch(env, { chatId, threadId, key, state, count }) 
       // Waktu perintah diterima; Python memakainya untuk melaporkan
       // durasi proses total di ringkasan akhir.
       requested_at: String(Date.now()),
+      // Kode akun topik ini untuk awalan nama file hasil render
+      // (mis. INF-A_20261213_210500_01.mp4); kosong = nama bawaan.
+      file_code: state.file_code || "",
     },
   });
   if (!result.ok) {
@@ -622,6 +634,7 @@ const USAGE_TEXT = [
   "/reminder — nyala/matikan pengingat produksi 05.00, 12.00, 19.00 WIB",
   "/outrodurasi — atur rentang durasi outro topik ini, mis. /outrodurasi 3 5",
   "/jadwal — produksi terjadwal harian, mis. /jadwal 05:00 6",
+  "/kode — kode akun untuk nama file hasil, mis. /kode INF-A",
   "/batal — batalkan proses yang sedang menunggu input",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
@@ -629,7 +642,7 @@ const USAGE_TEXT = [
 // Daftar perintah menu Telegram (tombol "/" di chat). Worker
 // memasangnya sendiri lewat setMyCommands saat versi berubah,
 // jadi menu selalu sinkron tanpa perlu BotFather.
-const COMMANDS_VERSION = "2026-12-12-jadwal";
+const COMMANDS_VERSION = "2026-12-13-kode";
 const BOT_COMMANDS = [
   { command: "start", description: "Panduan penggunaan bot" },
   { command: "utama", description: "Atur folder Video Utama topik ini" },
@@ -640,6 +653,7 @@ const BOT_COMMANDS = [
   { command: "reminder", description: "Nyala/matikan pengingat produksi harian" },
   { command: "outrodurasi", description: "Atur rentang durasi outro topik ini" },
   { command: "jadwal", description: "Produksi terjadwal harian topik ini" },
+  { command: "kode", description: "Kode akun untuk nama file hasil topik ini" },
   { command: "batal", description: "Batalkan proses yang sedang menunggu" },
   { command: "id", description: "Lihat ID chat dan topik ini" },
   { command: "help", description: "Panduan penggunaan bot" },
@@ -841,6 +855,9 @@ async function handleTelegramUpdate(request, env) {
               state.schedule_time
                 ? `⏰ Produksi terjadwal: ${state.schedule_count} video tiap ${state.schedule_time.replace(":", ".")} WIB (atur dengan /jadwal)`
                 : "⏰ Produksi terjadwal: nonaktif (aktifkan dengan /jadwal 05:00 6)",
+              state.file_code
+                ? `🏷️ Kode nama file: ${state.file_code} (hasil bernama ${state.file_code}_tanggal_jam_nomor.mp4)`
+                : "🏷️ Kode nama file: belum diatur (atur dengan /kode INF-A)",
               ...(state.rendering_until > Date.now()
                 ? ["🎬 Render sedang berjalan untuk topik ini."]
                 : []),
@@ -1114,6 +1131,78 @@ async function handleTelegramUpdate(request, env) {
               foldersReady
                 ? "Folder sudah lengkap, jadwal akan berjalan otomatis."
                 : "⚠️ Folder belum lengkap: jadwal baru berjalan setelah /utama dan /outro diatur.",
+            ].join("\n"),
+            threadId
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (name === "kode") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          const state = await readTopicState(env, chatId, threadId);
+          const argText = text
+            .trim()
+            .replace(/^\/kode(?:@[a-zA-Z0-9_]+)?\s*/i, "")
+            .trim();
+          const usageLines = [
+            "🏷️ Kode nama file topik ini",
+            "Hasil render topik ini akan bernama KODE_tanggal_jam_nomor.mp4,",
+            "mis. INF-A_20261213_210500_01.mp4 — aplikasi pendamping di HP",
+            "memakai awalan kode itu untuk mengelompokkan video per akun.",
+            "/kode INF-A — pasang kode INF-A di topik ini",
+            "/kode hapus — kembali ke nama file bawaan",
+            "/kode — lihat kode aktif",
+          ];
+          if (!argText) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                state.file_code
+                  ? `🏷️ Kode aktif topik ini: ${state.file_code}`
+                  : "🏷️ Kode nama file belum diatur di topik ini.",
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          if (/^(hapus|reset|off)$/i.test(argText)) {
+            state.file_code = null;
+            await writeTopicState(env, key, state);
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "↩️ Kode nama file topik ini dihapus. Hasil render kembali memakai nama bawaan.",
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,19}$/.test(argText)) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              [
+                "⚠️ Kode belum valid. Gunakan huruf, angka, dan tanda hubung saja, mis. INF-A.",
+                "",
+                ...usageLines.slice(1),
+              ].join("\n"),
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          state.file_code = argText.toUpperCase();
+          await writeTopicState(env, key, state);
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              `✅ Kode nama file topik ini: ${state.file_code}`,
+              `Hasil render berikutnya bernama ${state.file_code}_tanggal_jam_nomor.mp4.`,
             ].join("\n"),
             threadId
           );

@@ -49,6 +49,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import gdown
@@ -72,6 +73,7 @@ OUTRO_MIN_RAW = os.environ.get("OUTRO_MIN_SECONDS", "").strip()
 OUTRO_MAX_RAW = os.environ.get("OUTRO_MAX_SECONDS", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
 REQUESTED_AT_RAW = os.environ.get("REQUESTED_AT", "").strip()
+FILE_CODE = os.environ.get("FILE_CODE", "").strip().upper()
 SCRIPT_STARTED_AT = time.time()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
 MARK_USED_SECRET = os.environ.get("MARK_USED_SECRET", "").strip()
@@ -344,7 +346,13 @@ def send_telegram_video(video_path, caption=None, duration=None):
             return requests.post(
                 f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendVideo",
                 data=payload,
-                files={"video": video_file},
+                files={
+                "video": (
+                    Path(video_path).name,
+                    video_file,
+                    "video/mp4",
+                )
+            },
                 timeout=600,
             )
 
@@ -1122,9 +1130,22 @@ def main():
         )
         plan["outro_start"] = start
         plan["outro_clip_seconds"] = clip_seconds
-        plan["output_path"] = (
-            OUTPUT_DIR / f"{Path(plan['main']['rel_id']).stem}_stitched_{idx}.mp4"
-        )
+        if FILE_CODE:
+            # Nama berkode akun topik (perintah /kode di Worker),
+            # mis. INF-A_20261213_210500_01.mp4. Jam WIB membuat
+            # nama unik antar-batch pada hari yang sama; aplikasi
+            # pendamping di HP mengelompokkan dari awalan kode ini.
+            stamp = datetime.now(timezone(timedelta(hours=7))).strftime(
+                "%Y%m%d_%H%M%S"
+            )
+            plan["output_path"] = (
+                OUTPUT_DIR / f"{FILE_CODE}_{stamp}_{idx:02d}.mp4"
+            )
+        else:
+            plan["output_path"] = (
+                OUTPUT_DIR
+                / f"{Path(plan['main']['rel_id']).stem}_stitched_{idx}.mp4"
+            )
         prev_outro_id = outro["rel_id"]
         prev_outro_start = start
         prev_outro_duration = clip_seconds
