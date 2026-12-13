@@ -329,30 +329,46 @@ def send_telegram_message(text):
 
 
 def send_telegram_video(video_path, caption=None, duration=None):
-    """Kirim satu file MP4 hasil render ke Telegram via sendVideo."""
-    data = telegram_payload(
-        {
-            "width": TARGET_WIDTH,
-            "height": TARGET_HEIGHT,
-            "supports_streaming": "true",
-        }
-    )
-    if duration is not None:
+    """
+    Kirim satu file MP4 hasil render ke Telegram.
+
+    Topik berkode (/kode) dikirim sebagai dokumen: Telegram Android
+    mengganti nama unduhan sendVideo menjadi VID_tanggal_jam.mp4,
+    sedangkan dokumen mempertahankan nama file persis, dan nama
+    berkode itulah yang dipakai aplikasi pendamping di HP untuk
+    mengelompokkan antrean per akun. Topik tanpa kode tetap
+    sendVideo seperti semula.
+    """
+    if FILE_CODE:
+        data = telegram_payload({})
+        endpoint = "sendDocument"
+        field = "document"
+    else:
+        data = telegram_payload(
+            {
+                "width": TARGET_WIDTH,
+                "height": TARGET_HEIGHT,
+                "supports_streaming": "true",
+            }
+        )
+        endpoint = "sendVideo"
+        field = "video"
+    if duration is not None and not FILE_CODE:
         data["duration"] = int(round(duration))
     if caption:
         data["caption"] = caption[:1024]
     def _post_video(payload):
         with open(video_path, "rb") as video_file:
             return requests.post(
-                f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendVideo",
+                f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/{endpoint}",
                 data=payload,
                 files={
-                "video": (
-                    Path(video_path).name,
-                    video_file,
-                    "video/mp4",
-                )
-            },
+                    field: (
+                        Path(video_path).name,
+                        video_file,
+                        "video/mp4",
+                    )
+                },
                 timeout=600,
             )
 
@@ -1212,7 +1228,12 @@ def main():
             )
             send_telegram_video(
                 output_path,
-                caption=f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s",
+                caption=(
+                    f"{Path(output_path).name}\n"
+                    f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s"
+                    if FILE_CODE
+                    else f"Durasi: {dur_main:.1f}s -> {dur_out:.1f}s"
+                ),
                 duration=dur_out,
             )
             newly_used.append(main_item["rel_id"])
