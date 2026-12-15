@@ -892,8 +892,77 @@ def pick_outro_clip(outro_duration, same_as_prev, prev_start, prev_duration,
 
 VIDEO_NORMALIZE = (
     f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-    f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps={TARGET_FPS},format=yuv420p"
+    f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps={TARGET_FPS},format=yuv420p,"
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 )
+
+
+def probe_color(video_path):
+    """Info warna stream video pertama; gagal probe -> dict kosong."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries",
+            "stream=color_transfer,color_primaries,color_space",
+            "-of", "json", str(video_path),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        streams = json.loads(result.stdout).get("streams") or []
+        return streams[0] if streams else {}
+    except (ValueError, AttributeError):
+        return {}
+
+
+_ZSCALE_AVAILABLE = None
+
+
+def zscale_available():
+    global _ZSCALE_AVAILABLE
+    if _ZSCALE_AVAILABLE is None:
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-filters"],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            _ZSCALE_AVAILABLE = " zscale " in result.stdout
+        except Exception:
+            _ZSCALE_AVAILABLE = False
+    return _ZSCALE_AVAILABLE
+
+
+def build_normalize_filter(video_path):
+    """
+    Filter normalisasi per file: konversi warna ke bt709 SDR dulu
+    bila perlu, baru scale+crop 1080x1920.
+
+    MOV iPhone sering HDR (HLG/PQ, primaries bt2020) atau wide-gamut
+    Display P3. Tanpa konversi, nilai warnanya dibaca player/Telegram
+    sebagai bt709 biasa sehingga pink lembut berubah merah menyala.
+    """
+    color = probe_color(video_path)
+    transfer = str(color.get("color_transfer") or "").lower()
+    primaries = str(color.get("color_primaries") or "").lower()
+    is_hdr = transfer in ("smpte2084", "arib-std-b67")
+    is_wide_gamut = primaries in ("bt2020", "smpte432")
+    if is_hdr and zscale_available():
+        # HDR (PQ/HLG, bt2020) -> linear -> tone-map hable -> bt709 SDR.
+        return (
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,"
+            f"{VIDEO_NORMALIZE}"
+        )
+    if is_hdr:
+        # Fallback tanpa zscale: konversi colorspace bt2020 -> bt709.
+        return f"{VIDEO_NORMALIZE},colorspace=all=bt709:iall=bt2020"
+    if is_wide_gamut and zscale_available():
+        # SDR wide-gamut (Display P3/bt2020) -> bt709.
+        return f"zscale=p=bt709:m=bt709:t=bt709:r=tv,{VIDEO_NORMALIZE}"
+    if is_wide_gamut:
+        return f"{VIDEO_NORMALIZE},colorspace=all=bt709:iall=bt2020"
+    return VIDEO_NORMALIZE
 
 
 def process_one_video(
@@ -922,8 +991,8 @@ def process_one_video(
 
     filter_complex = ";".join(
         [
-            f"[0:v]{VIDEO_NORMALIZE}[v0]",
-            f"[1:v]{VIDEO_NORMALIZE}[v1]",
+            f"[0:v]{build_normalize_filter(main_path)}[v0]",
+            f"[1:v]{build_normalize_filter(outro_path)}[v1]",
             "[v0][v1]concat=n=2:v=1:a=0[outv]",
         ]
     )
@@ -945,6 +1014,9 @@ def process_one_video(
         "-profile:v", "high",
         "-level", "4.2",
         "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
         "-shortest",
         "-movflags", "+faststart",
         str(output_path),
