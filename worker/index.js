@@ -1120,7 +1120,15 @@ async function handleTelegramUpdate(request, env) {
           }
           state.schedule_time = time;
           state.schedule_count = count;
-          state.schedule_last_run_date = null;
+          // Jika jam jadwal sudah lewat hari ini, tandai hari ini sebagai
+          // sudah terlewat agar bot tidak langsung generate saat jadwal
+          // baru diatur; produksi pertama mulai besok pada jam tersebut.
+          const [schedHour, schedMinute] = time.split(":").map(Number);
+          const startsTomorrow =
+            getMinutesWIB() >= schedHour * 60 + schedMinute;
+          state.schedule_last_run_date = startsTomorrow
+            ? getTodayWIB()
+            : null;
           await writeTopicState(env, key, state);
           const foldersReady = Boolean(state.main_url && state.outro_url);
           await sendTelegramMessage(
@@ -1128,9 +1136,11 @@ async function handleTelegramUpdate(request, env) {
             chatId,
             [
               `✅ Produksi terjadwal aktif: ${count} video tiap ${time.replace(":", ".")} WIB.`,
-              foldersReady
-                ? "Folder sudah lengkap, jadwal akan berjalan otomatis."
-                : "⚠️ Folder belum lengkap: jadwal baru berjalan setelah /utama dan /outro diatur.",
+              startsTomorrow
+                ? `Jam ${time.replace(":", ".")} hari ini sudah lewat, jadi produksi pertama mulai besok.`
+                : foldersReady
+                  ? "Folder sudah lengkap, jadwal akan berjalan otomatis."
+                  : "⚠️ Folder belum lengkap: jadwal baru berjalan setelah /utama dan /outro diatur.",
             ].join("\n"),
             threadId
           );
