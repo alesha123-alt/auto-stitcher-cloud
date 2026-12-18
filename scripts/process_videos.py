@@ -35,8 +35,14 @@ Environment variables:
   LAST_OUTRO_DURATION (opsional) durasi potongan (detik) outro terakhir
   OUTRO_MIN_SECONDS   (opsional, default 3) batas bawah durasi outro
   OUTRO_MAX_SECONDS   (opsional, default 5) batas atas durasi outro
+  MAIN_REQUEST        (opsional) subfolder tema utama yang diminta
+                      batch ini (nama grup/pendek, mis. "bali"), atau
+                      "campur" untuk rotasi antar-subfolder tingkat
+                      pertama; kosong = berurutan seperti sebelumnya
   OUTRO_REQUEST       (opsional) nama subfolder produk outro yang
-                      diminta batch ini, atau "campur" untuk rotasi
+                      diminta batch ini (nama grup/pendek, mis.
+                      "metoo" = semua subfolder metoo*, "mw5" =
+                      metoo-mw5), atau "campur" untuk rotasi
                       antar-subfolder; kosong = acak semua outro
   TOPIC_KEY           (opsional) key KV topik untuk sinkronisasi
                       used_files, mis. "topic:-100xxx:123"
@@ -78,6 +84,7 @@ OUTRO_MAX_RAW = os.environ.get("OUTRO_MAX_SECONDS", "").strip()
 TOPIC_KEY = os.environ.get("TOPIC_KEY", "").strip()
 REQUESTED_AT_RAW = os.environ.get("REQUESTED_AT", "").strip()
 FILE_CODE = os.environ.get("FILE_CODE", "").strip().upper()
+MAIN_REQUEST = os.environ.get("MAIN_REQUEST", "").strip()
 OUTRO_REQUEST = os.environ.get("OUTRO_REQUEST", "").strip()
 SCRIPT_STARTED_AT = time.time()
 WORKER_URL = os.environ.get("WORKER_URL", "").strip()
@@ -837,34 +844,191 @@ def pick_outro(outros, prev_outro_id):
     return random.choice(pool)
 
 
-def outro_product_name(outro):
-    """Nama subfolder produk outro, mis. 'metoo' dari 'metoo/a.mp4'.
+def first_level_folder(item):
+    """Subfolder tingkat pertama sebuah item, mis. 'metoo-mw5'.
 
-    Outro di root folder outro tidak punya produk (string kosong).
-    Hanya subfolder tingkat pertama yang dianggap produk; subfolder
-    lebih dalam tetap bagian dari produk yang sama.
+    Item di root tidak punya subfolder (string kosong). Subfolder
+    lebih dalam (mis. utama/bali/batch-1/x.mp4) tetap bagian dari
+    tema/produk tingkat pertama yang sama.
     """
-    rel_id = str(outro.get("rel_id", "")).replace("\\", "/")
+    rel_id = str(item.get("rel_id", "")).replace("\\", "/")
     return rel_id.split("/", 1)[0] if "/" in rel_id else ""
+
+
+def outro_product_name(outro):
+    """Nama subfolder produk outro, mis. 'metoo' dari 'metoo/a.mp4'."""
+    return first_level_folder(outro)
+
+
+def main_theme_name(item):
+    """Nama subfolder tema utama, mis. 'bali' dari 'bali/a.mp4'."""
+    return first_level_folder(item)
+
+
+def folder_label(name):
+    """Label folder aman untuk nama file, mis. 'METOO-MW5'."""
+    label = re.sub(r"[^A-Za-z0-9]+", "-", str(name or "")).strip("-").upper()
+    return label[:40]
 
 
 def outro_product_label(outro):
     """Label produk aman untuk nama file, mis. 'METOO' atau 'MEREK-B'."""
-    name = outro_product_name(outro)
-    label = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").upper()
-    return label[:40]
+    return folder_label(outro_product_name(outro))
+
+
+def main_theme_label(item):
+    """Label tema utama aman untuk nama file, mis. 'BALI'."""
+    return folder_label(main_theme_name(item))
+
+
+def normalize_folder_key(value):
+    """Normalisasi nama folder/permintaan: kecil, pemisah jadi strip.
+
+    'Metoo MW5', 'metoo_mw5', dan 'metoo-mw5' semuanya menjadi
+    'metoo-mw5'.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
 
 
 def _normalize_outro_key(value):
     return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
 
 
+def group_by_first_level(items):
+    """Kelompokkan item berdasarkan subfolder tingkat pertama."""
+    groups = {}
+    for item in items:
+        groups.setdefault(first_level_folder(item), []).append(item)
+    return groups
+
+
 def group_outros_by_product(outros):
     """Kelompokkan outro berdasarkan subfolder produk tingkat pertama."""
-    groups = {}
-    for outro in outros:
-        groups.setdefault(outro_product_name(outro), []).append(outro)
-    return groups
+    return group_by_first_level(outros)
+
+
+def _sorted_folders(groups):
+    return sorted(
+        (folder for folder in groups if folder),
+        key=lambda folder: (normalize_folder_key(folder), folder.lower()),
+    )
+
+
+def resolve_requested_folders(items, request, kind):
+    """Selesaikan permintaan nama pendek/grup ke daftar subfolder.
+
+    Aturan nama grup umum (utama dan outro sama):
+    - Permintaan yang cocok sebagai grup: folder == permintaan atau
+      diawali permintaan + "-" (setelah normalisasi). Semua folder
+      itu satu grup; lebih dari satu berarti bergiliran antar-folder
+      grup, tepat satu berarti spesifik folder itu. Contoh:
+      "metoo" -> metoo, metoo-mouthwash, metoo-mw3, metoo-mw5;
+      "bali" -> bali, bali-2; "bali-2" -> bali-2 saja.
+    - Bila bukan grup, kata permintaan yang menjadi satu token
+      strip di tepat satu folder memilih folder itu ("mw5" ->
+      metoo-mw5, "peeling" -> reglow-peeling). Token di lebih dari
+      satu folder = ambigu.
+    - Tidak cocok / ambigu: ValueError menyebut subfolder yang
+      tersedia, sebelum render dan sebelum stok ditandai terpakai.
+    """
+    groups = group_by_first_level(items)
+    folders = _sorted_folders(groups)
+    request_key = normalize_folder_key(request)
+    if not request_key:
+        raise ValueError(f"Permintaan {kind} kosong.")
+    group = [
+        folder
+        for folder in folders
+        if normalize_folder_key(folder) == request_key
+        or normalize_folder_key(folder).startswith(request_key + "-")
+    ]
+    if group:
+        return group
+    token_matches = [
+        folder
+        for folder in folders
+        if request_key in normalize_folder_key(folder).split("-")
+    ]
+    available_text = ", ".join(folders) if folders else "(tidak ada subfolder)"
+    if len(token_matches) == 1:
+        return token_matches
+    if len(token_matches) > 1:
+        raise ValueError(
+            f"Permintaan {kind} '{request}' ambigu untuk subfolder: "
+            f"{', '.join(token_matches)}. Tulis nama yang lebih spesifik. "
+            f"Subfolder {kind} yang tersedia: {available_text}."
+        )
+    raise ValueError(
+        f"{kind.capitalize()} '{request}' tidak ditemukan. Subfolder "
+        f"{kind} yang tersedia: {available_text}. Periksa ejaannya."
+    )
+
+
+def _rotate_queues(queues, folders, count, start=0):
+    """Ambil bergiliran dari antrean tiap folder sampai count/stok habis."""
+    if not folders or count <= 0:
+        return []
+    order = folders[start % len(folders):] + folders[:start % len(folders)]
+    selected = []
+    while len(selected) < count:
+        progressed = False
+        for folder in order:
+            if len(selected) >= count:
+                break
+            if queues[folder]:
+                selected.append(queues[folder].pop(0))
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
+def plan_main_selection(unused_videos, count, request="", used_count=0,
+                        all_videos=None):
+    """Pilih video utama untuk satu batch; tidak pernah berulang.
+
+    - Tanpa permintaan: berurutan sesuai jalur file (perilaku lama
+      persis, termasuk file di root dan subfolder mana pun).
+    - "campur": bergiliran antar-subfolder tingkat pertama; tema
+      pembuka bergeser menurut used_count agar batch berikutnya
+      tidak selalu dimulai tema yang sama. Satu tema = berurutan.
+    - Nama grup/pendek: hanya pool folder hasil resolusi nama;
+      grup lebih dari satu folder bergiliran antar-folder grup.
+    Stok pool kurang dari count: ambil seadanya yang tersedia,
+    tanpa duplikat dan tanpa meminjam tema lain.
+    """
+    request = str(request or "").strip()
+    if count <= 0:
+        return []
+    if not request:
+        return list(unused_videos[:count])
+    groups = group_by_first_level(unused_videos)
+    if normalize_folder_key(request) == "campur":
+        folders = _sorted_folders(groups)
+        if len(folders) <= 1:
+            # Satu tema (atau hanya root): sama seperti berurutan,
+            # tetapi file root di luar tema tidak ikut bila ada tema.
+            if folders:
+                return list(groups[folders[0]][:count])
+            return list(unused_videos[:count])
+        queues = {folder: list(groups[folder]) for folder in folders}
+        return _rotate_queues(
+            queues, folders, count, start=used_count % len(folders)
+        )
+    # Resolusi nama terhadap seluruh folder (termasuk yang stoknya
+    # sudah habis terpakai) agar "utama bali" saat stok bali habis
+    # dilaporkan sebagai stok habis, bukan folder tidak ditemukan.
+    folders = resolve_requested_folders(
+        all_videos if all_videos is not None else unused_videos,
+        request,
+        "utama",
+    )
+    if len(folders) == 1:
+        return list(groups.get(folders[0], [])[:count])
+    queues = {folder: list(groups.get(folder, [])) for folder in folders}
+    return _rotate_queues(
+        queues, folders, count, start=used_count % len(folders)
+    )
 
 
 class _OutroCycle:
@@ -903,91 +1067,94 @@ class _OutroCycle:
         return outro
 
 
+def _plan_outro_rotation(outros, count, folders, prev_outro_id=None):
+    """Bergiliran antar-folder outro; mulai setelah folder terakhir."""
+    groups = group_by_first_level(outros)
+    cycles = {
+        folder: _OutroCycle(groups[folder], prev_outro_id)
+        for folder in folders
+    }
+    start = 0
+    prev_folder = ""
+    if prev_outro_id and "/" in str(prev_outro_id):
+        prev_folder = str(prev_outro_id).split("/", 1)[0]
+    if prev_folder in folders:
+        start = (folders.index(prev_folder) + 1) % len(folders)
+    else:
+        start = random.randrange(len(folders))
+    return [
+        cycles[folders[(start + idx) % len(folders)]].next()
+        for idx in range(count)
+    ]
+
+
 def _resolve_requested_outro_pool(outros, request):
-    """Cari pool outro untuk permintaan nama subfolder/file tertentu."""
-    groups = group_outros_by_product(outros)
-    request_key = _normalize_outro_key(request)
+    """Pool outro satu folder/file untuk permintaan spesifik.
 
-    # Nama subfolder produk: persis (abaikan kapital) dulu, lalu
-    # bentuk longgar tanpa spasi/strip/underscore.
-    for product, pool in groups.items():
-        if product and product.lower() == request.lower():
-            return pool
-    normalized = [
-        pool
-        for product, pool in groups.items()
-        if product and _normalize_outro_key(product) == request_key
-    ]
-    if len(normalized) == 1:
-        return normalized[0]
-    if len(normalized) > 1:
-        raise ValueError(
-            f"Permintaan outro '{request}' ambigu untuk beberapa "
-            "subfolder. Tulis nama subfoldernya persis."
-        )
-
-    # Nama file persis / nama file unik juga diterima, mis.
-    # "metoo/pink.mp4" atau "pink".
-    exact = [
-        outro
-        for outro in outros
-        if outro["rel_id"].lower() == request.lower()
-        or Path(outro["rel_id"]).name.lower() == request.lower()
-        or _normalize_outro_key(Path(outro["rel_id"]).stem) == request_key
-    ]
-    if len(exact) == 1:
-        return exact
-    if len(exact) > 1:
-        raise ValueError(
-            f"Permintaan outro '{request}' cocok dengan beberapa file. "
-            "Tulis jalur subfoldernya, mis. metoo/pink.mp4."
-        )
-
-    available = sorted(product for product in groups if product)
-    available_text = ", ".join(available) if available else "(tidak ada subfolder)"
-    raise ValueError(
-        f"Outro '{request}' tidak ditemukan. Subfolder outro yang "
-        f"tersedia: {available_text}. Periksa ejaannya atau ketik "
-        "buatkan video tanpa permintaan outro untuk pilihan acak."
-    )
+    Permintaan grup lebih dari satu folder ditangani
+    plan_outro_selection sebagai rotasi; fungsi ini untuk pool
+    tunggal, termasuk nama file persis/unik (perilaku lama).
+    """
+    try:
+        folders = resolve_requested_folders(outros, request, "outro")
+    except ValueError as folder_error:
+        # Nama file persis / nama file unik juga diterima, mis.
+        # "metoo/pink.mp4" atau "pink" (perilaku live sebelumnya).
+        request_key = _normalize_outro_key(request)
+        exact = [
+            outro
+            for outro in outros
+            if outro["rel_id"].lower() == request.lower()
+            or Path(outro["rel_id"]).name.lower() == request.lower()
+            or _normalize_outro_key(Path(outro["rel_id"]).stem) == request_key
+        ]
+        if len(exact) == 1:
+            return exact
+        if len(exact) > 1:
+            raise ValueError(
+                f"Permintaan outro '{request}' cocok dengan beberapa file. "
+                "Tulis jalur subfoldernya, mis. metoo/pink.mp4."
+            )
+        raise folder_error
+    groups = group_by_first_level(outros)
+    return list(groups[folders[0]])
 
 
 def plan_outro_selection(outros, count, request="", prev_outro_id=None):
     """Rencanakan outro untuk satu batch.
 
     - Tanpa permintaan: acak dari seluruh folder outro.
-    - Nama subfolder/file: hanya dari pool yang diminta.
     - "campur": bergiliran antar-subfolder produk tingkat pertama
       (file di root tidak ikut rotasi bila subfolder produk ada).
+    - Nama grup (mis. "metoo"): bergiliran antar-subfolder grup
+      itu saja (metoo, metoo-mouthwash, metoo-mw3, metoo-mw5).
+    - Kata pembeda unik (mis. "mw5") / nama spesifik / nama file:
+      hanya dari pool yang diminta.
 
     Di semua mode, outro tidak berulang dalam batch selama pool-nya
     cukup; bila pool habis, outro boleh dipakai lagi dengan potongan
     berbeda (diatur ingatan potongan di pemanggil).
     """
     request = str(request or "").strip()
-    if request.lower() == "campur":
+    if normalize_folder_key(request) == "campur":
         groups = group_outros_by_product(outros)
-        products = sorted(product for product in groups if product)
+        products = _sorted_folders(groups)
         if not products:
             cycle = _OutroCycle(outros, prev_outro_id)
             return [cycle.next() for _ in range(count)]
-        cycles = {
-            product: _OutroCycle(groups[product], prev_outro_id)
-            for product in products
-        }
-        # Mulai setelah produk outro terakhir batch sebelumnya agar
-        # produk pertama alfabet tidak selalu kebagian sisa batch.
-        start = 0
-        if prev_outro_id and "/" in str(prev_outro_id):
-            prev_product = str(prev_outro_id).split("/", 1)[0]
-            if prev_product in products:
-                start = (products.index(prev_product) + 1) % len(products)
-        else:
-            start = random.randrange(len(products))
-        return [
-            cycles[products[(start + idx) % len(products)]].next()
-            for idx in range(count)
-        ]
+        return _plan_outro_rotation(outros, count, products, prev_outro_id)
+
+    if request:
+        # Grup lebih dari satu folder = rotasi antar-folder grup.
+        # Resolusi folder yang gagal jatuh ke nama file (lama).
+        try:
+            folders = resolve_requested_folders(outros, request, "outro")
+        except ValueError:
+            folders = []
+        if len(folders) > 1:
+            return _plan_outro_rotation(
+                outros, count, folders, prev_outro_id
+            )
 
     pool = (
         _resolve_requested_outro_pool(outros, request)
@@ -996,6 +1163,33 @@ def plan_outro_selection(outros, count, request="", prev_outro_id=None):
     )
     cycle = _OutroCycle(pool, prev_outro_id)
     return [cycle.next() for _ in range(count)]
+
+
+def build_output_path(main_item, outro, idx, batch_stamp,
+                      file_code="", main_request=""):
+    """Nama file hasil dengan label subfolder lengkap asal klip.
+
+    Tanpa permintaan utama, nama berkode persis seperti sebelumnya
+    (INF-A_METOO_20261218_101500_01.mp4). Dengan permintaan utama,
+    label tema+produk ditaruh SETELAH cap waktu+nomor urut agar
+    sortir nama file Worker (kode -> cap waktu -> nomor) tidak
+    rusak oleh label yang berbeda antar-video/batch, mis.
+    INF-A_20261218_101500_01_BALI-METOO-MW5.mp4.
+    """
+    theme_label = main_theme_label(main_item)
+    product_label = outro_product_label(outro)
+    labels = [label for label in (theme_label, product_label) if label]
+    if file_code and main_request:
+        label_part = f"_{'-'.join(labels)}" if labels else ""
+        return OUTPUT_DIR / f"{file_code}_{batch_stamp}_{idx:02d}{label_part}.mp4"
+    if file_code:
+        label_part = f"{product_label}_" if product_label else ""
+        return OUTPUT_DIR / f"{file_code}_{label_part}{batch_stamp}_{idx:02d}.mp4"
+    label_part = f"_{'-'.join(labels)}" if labels else ""
+    return (
+        OUTPUT_DIR
+        / f"{Path(main_item['rel_id']).stem}{label_part}_stitched_{idx}.mp4"
+    )
 
 
 def pick_outro_clip(outro_duration, same_as_prev, prev_start, prev_duration,
@@ -1311,34 +1505,58 @@ def main():
             f"tersebut. {SEND_OUTRO_LINK_HINT}"
         )
 
-    # Anti-duplikat: buang yang sudah terpakai, ambil count teratas.
+    # Anti-duplikat: buang yang sudah terpakai, lalu pilih sesuai
+    # permintaan utama batch ini (kosong = berurutan seperti lama).
+    # Nama utama/outro yang salah/ambigu berhenti di sini, sebelum
+    # unduhan/render dan sebelum stok ditandai terpakai;
+    # fail_with_telegram membuka kunci batch (batch_done).
     unused_videos = [
         item for item in main_videos if item["rel_id"] not in used_files
     ]
-    selected = unused_videos[:count]
+    try:
+        selected = plan_main_selection(
+            unused_videos,
+            count,
+            request=MAIN_REQUEST,
+            used_count=len(used_files),
+            all_videos=main_videos,
+        )
+    except ValueError as exc:
+        fail_with_telegram(str(exc))
     total = len(selected)
 
     if total == 0:
-        final_text = (
-            "⚠️ Stok video utama habis: 0 video belum terpakai dari "
-            f"{len(main_videos)} file di folder Video Utama. Tambahkan "
-            "video baru ke folder tersebut atau ketik /resetstok di "
-            "topik ini untuk mengulang stok."
-        )
+        if MAIN_REQUEST:
+            final_text = (
+                f"⚠️ Stok video utama untuk permintaan '{MAIN_REQUEST}' "
+                "habis: 0 video belum terpakai di pool itu. Tambahkan "
+                "video baru ke subfolder tersebut, minta tema lain, "
+                "atau ketik /resetstok di topik ini untuk mengulang stok."
+            )
+        else:
+            final_text = (
+                "⚠️ Stok video utama habis: 0 video belum terpakai dari "
+                f"{len(main_videos)} file di folder Video Utama. Tambahkan "
+                "video baru ke folder tersebut atau ketik /resetstok di "
+                "topik ini untuk mengulang stok."
+            )
         report_batch_done()
         if not edit_status(status_id, final_text):
             send_telegram_message(final_text)
         return
 
-    if len(unused_videos) < count:
+    if total < count:
+        pool_text = (
+            f"pool utama '{MAIN_REQUEST}'" if MAIN_REQUEST
+            else "video utama"
+        )
         send_telegram_message(
-            f"⚠️ Stok video utama tersisa {len(unused_videos)}, kurang "
-            f"dari {count} yang diminta. Memproses {total} video saja."
+            f"⚠️ Stok {pool_text} tersisa {total}, kurang "
+            f"dari {count} yang diminta. Memproses {total} video saja "
+            "tanpa meminjam tema lain."
         )
 
-    # Rencanakan outro per video. Utama tidak diubah: tetap diambil
-    # berurutan dan anti-duplikat seperti sebelumnya. Permintaan
-    # outro hanya menyaring/merotasi pool outro batch ini.
+    # Rencanakan outro per video sesuai permintaan batch ini.
     try:
         planned_outros = plan_outro_selection(
             outro_videos,
@@ -1404,25 +1622,12 @@ def main():
         )
         plan["outro_start"] = start
         plan["outro_clip_seconds"] = clip_seconds
+        plan["main_theme"] = main_theme_name(plan["main"])
         plan["outro_product"] = outro_product_name(outro)
-        product_label = outro_product_label(outro)
-        if FILE_CODE:
-            # Nama berkode akun topik (perintah /kode di Worker),
-            # mis. INF-A_METOO_20261218_101500_01.mp4. Label produk
-            # dari subfolder outro membantu memasang keranjang yang
-            # benar; awalan kode akun tetap di depan untuk Worker.
-            label_part = f"{product_label}_" if product_label else ""
-            plan["output_path"] = (
-                OUTPUT_DIR
-                / f"{FILE_CODE}_{label_part}{batch_stamp}_{idx:02d}.mp4"
-            )
-        else:
-            label_part = f"_{product_label}" if product_label else ""
-            plan["output_path"] = (
-                OUTPUT_DIR
-                / f"{Path(plan['main']['rel_id']).stem}{label_part}"
-                f"_stitched_{idx}.mp4"
-            )
+        plan["output_path"] = build_output_path(
+            plan["main"], outro, idx, batch_stamp,
+            file_code=FILE_CODE, main_request=MAIN_REQUEST,
+        )
         last_cut_by_outro[outro["rel_id"]] = (start, clip_seconds)
 
     # Render paralel, kirim berurutan agar urutan video terjaga.
@@ -1488,6 +1693,8 @@ def main():
             caption_lines = []
             if FILE_CODE:
                 caption_lines.append(Path(output_path).name)
+            if MAIN_REQUEST and plan.get("main_theme"):
+                caption_lines.append(f"🎞️ Utama: {plan['main_theme']}")
             if plan.get("outro_product"):
                 caption_lines.append(f"🎬 Outro: {plan['outro_product']}")
             caption_lines.append(

@@ -210,8 +210,10 @@ function defaultTopicState() {
     awaiting_utama: false,
     awaiting_outro: false,
     awaiting_count: false,
-    // Permintaan outro untuk batch yang sedang menunggu jumlah
-    // (mis. "metoo" atau "campur"); kosong = outro acak.
+    // Permintaan utama/outro untuk batch yang sedang menunggu
+    // jumlah saja (bukan setting persisten); kosong = bawaan
+    // (utama berurutan, outro acak).
+    awaiting_main_request: "",
     awaiting_outro_request: "",
     reminder: true,
     last_generated_date: null,
@@ -251,6 +253,9 @@ function parseTopicState(raw) {
         if (parsed.awaiting_field === "main_url") state.awaiting_utama = true;
         if (parsed.awaiting_field === "outro_url") state.awaiting_outro = true;
         state.awaiting_count = parsed.awaiting_count === true;
+        if (typeof parsed.awaiting_main_request === "string") {
+          state.awaiting_main_request = parsed.awaiting_main_request.slice(0, 120);
+        }
         if (typeof parsed.awaiting_outro_request === "string") {
           state.awaiting_outro_request = parsed.awaiting_outro_request.slice(0, 120);
         }
@@ -466,46 +471,98 @@ function parseVideoCount(text) {
   return count >= 1 && count <= 30 ? count : null;
 }
 
+// PARSER-START: permintaan utama/outro per batch (diuji di tests/).
+// Klausa "utama <nama>" dan "outro <nama>" boleh muncul dalam
+// urutan mana pun, masing-masing paling banyak sekali, dengan
+// titik dua opsional. Nilai boleh mengandung spasi (dinormalisasi
+// di Python), tetapi tidak boleh mengandung kata kunci klausa lain.
+function parseRequestClauses(rest) {
+  const text = String(rest || "").trim();
+  if (!text) return { mainRequest: "", outroRequest: "", invalid: false };
+  const clausePattern = /(?:^|\s)(utama|outro)(?::|\s+)\s*/gi;
+  const clauses = [];
+  let match;
+  while ((match = clausePattern.exec(text)) !== null) {
+    clauses.push({
+      kind: match[1].toLowerCase(),
+      valueStart: clausePattern.lastIndex,
+      clauseStart: match.index,
+    });
+  }
+  if (clauses.length === 0 || clauses[0].clauseStart !== 0) {
+    return { mainRequest: "", outroRequest: "", invalid: true };
+  }
+  const requests = { utama: "", outro: "" };
+  for (let i = 0; i < clauses.length; i += 1) {
+    const end =
+      i + 1 < clauses.length ? clauses[i + 1].clauseStart : text.length;
+    const value = text.slice(clauses[i].valueStart, end).trim();
+    if (!value || requests[clauses[i].kind]) {
+      return { mainRequest: "", outroRequest: "", invalid: true };
+    }
+    requests[clauses[i].kind] = value.slice(0, 120);
+  }
+  return {
+    mainRequest: requests.utama,
+    outroRequest: requests.outro,
+    invalid: false,
+  };
+}
+
 function parseBuatkanVideo(text) {
   const trimmed = (text || "").trim();
-  // Permintaan outro opsional di akhir perintah, mis.
-  // "buatkan video 6 outro metoo" (subfolder produk) atau
-  // "buatkan video 12 outro campur" (rotasi antar-subfolder).
-  // Tanpa permintaan, outro dipilih acak seperti sebelumnya.
+  // Permintaan utama/outro opsional per batch, mis.
+  // "buatkan video 6 utama bali", "buatkan video 12 utama campur
+  // outro metoo", atau urutan terbalik "outro metoo utama campur".
+  // Tanpa permintaan: utama berurutan, outro acak (perilaku lama).
   const match =
-    trimmed.match(
-      /^buatkan\s+video(?:\s+(\d{1,3}))?(?:\s+outro(?::|\s+)\s*(.+?))?\s*$/i
-    ) ||
-    trimmed.match(
-      /^buatkan\s+(\d{1,3})\s+video(?:\s+outro(?::|\s+)\s*(.+?))?\s*$/i
-    );
+    trimmed.match(/^buatkan\s+video(?:\s+(\d{1,3}))?(?:\s+(.+?))?\s*$/i) ||
+    trimmed.match(/^buatkan\s+(\d{1,3})\s+video(?:\s+(.+?))?\s*$/i);
   if (!match) {
-    return { matched: false, count: null, invalid: false, outroRequest: "" };
+    return {
+      matched: false,
+      count: null,
+      invalid: false,
+      mainRequest: "",
+      outroRequest: "",
+    };
   }
-  const outroRequest = (match[2] || "").trim().slice(0, 120);
+  const clauses = parseRequestClauses(match[2] || "");
+  if (clauses.invalid) {
+    return {
+      matched: true,
+      count: null,
+      invalid: true,
+      mainRequest: "",
+      outroRequest: "",
+    };
+  }
+  const { mainRequest, outroRequest } = clauses;
   if (!match[1]) {
-    return { matched: true, count: null, invalid: false, outroRequest };
+    return { matched: true, count: null, invalid: false, mainRequest, outroRequest };
   }
   const count = Number.parseInt(match[1], 10);
   return count >= 1 && count <= 30
-    ? { matched: true, count, invalid: false, outroRequest }
-    : { matched: true, count: null, invalid: true, outroRequest };
+    ? { matched: true, count, invalid: false, mainRequest, outroRequest }
+    : { matched: true, count: null, invalid: true, mainRequest, outroRequest };
 }
 
 function parseCountReply(text) {
   const match = (text || "")
     .trim()
-    .match(
-      /^(\d{1,3})(?:\s*video)?(?:\s+outro(?::|\s+)\s*(.+?))?\s*$/i
-    );
+    .match(/^(\d{1,3})(?:\s*video)?(?:\s+(.+?))?\s*$/i);
   if (!match) return null;
   const count = Number.parseInt(match[1], 10);
   if (count < 1 || count > 30) return null;
+  const clauses = parseRequestClauses(match[2] || "");
+  if (clauses.invalid) return null;
   return {
     count,
-    outroRequest: (match[2] || "").trim().slice(0, 120),
+    mainRequest: clauses.mainRequest,
+    outroRequest: clauses.outroRequest,
   };
 }
+// PARSER-END
 
 function recordProduction(state, count) {
   const today = getTodayWIB();
@@ -566,7 +623,7 @@ async function dispatchRenderBatch(env, clientPayload) {
 // kegagalan dispatch mengembalikan catatan produksi seperti semula.
 async function dispatchTopicBatch(
   env,
-  { chatId, threadId, key, state, count, outroRequest = "" }
+  { chatId, threadId, key, state, count, mainRequest = "", outroRequest = "" }
 ) {
   if (state.rendering_until > Date.now()) {
     return { status: "busy" };
@@ -582,6 +639,7 @@ async function dispatchTopicBatch(
   };
   recordProduction(state, count);
   state.awaiting_count = false;
+  state.awaiting_main_request = "";
   state.awaiting_outro_request = "";
   state.awaiting_utama = false;
   state.awaiting_outro = false;
@@ -622,7 +680,10 @@ async function dispatchTopicBatch(
       // Kode akun topik ini untuk awalan nama file hasil render
       // (mis. INF-A_20261213_210500_01.mp4); kosong = nama bawaan.
       file_code: state.file_code || "",
-      // Permintaan outro batch ini saja (nama subfolder produk
+      // Permintaan utama batch ini saja (nama grup/pendek tema
+      // atau "campur"); kosong = berurutan seperti sebelumnya.
+      main_request: String(mainRequest || "").slice(0, 120),
+      // Permintaan outro batch ini saja (nama grup/pendek produk
       // atau "campur"); kosong = acak dari seluruh folder outro.
       outro_request: String(outroRequest || "").slice(0, 120),
     },
@@ -656,9 +717,11 @@ const USAGE_TEXT = [
   "",
   "2️⃣ Ketik 'buatkan video' lalu balas dengan jumlah video (1-30)",
   "    untuk mulai produksi dari folder topik ini.",
-  "    Outro bisa diminta per batch: 'buatkan video 6 outro metoo'",
-  "    memakai subfolder outro metoo, 'buatkan video 12 outro campur'",
-  "    bergiliran antar-subfolder produk. Tanpa permintaan = acak.",
+  "    Utama/outro bisa diminta per batch: 'buatkan video 6 utama bali'",
+  "    hanya tema bali, 'buatkan video 12 utama campur outro metoo'",
+  "    utama bergiliran antar-tema dan outro bergiliran semua produk",
+  "    metoo. Nama pendek cukup: 'outro mw5' = subfolder metoo-mw5.",
+  "    Tanpa permintaan: utama berurutan, outro acak.",
   "    Video diproses bersih tanpa teks tambahan. Selama render,",
   "    pesan status progres akan diperbarui langsung di topik ini.",
   "",
@@ -778,6 +841,8 @@ async function handleTelegramUpdate(request, env) {
           const pendingState = await readTopicState(env, chatId, threadId);
           if (pendingState.awaiting_count) {
             pendingState.awaiting_count = false;
+            pendingState.awaiting_main_request = "";
+            pendingState.awaiting_outro_request = "";
             await writeTopicState(env, key, pendingState);
           }
         }
@@ -983,6 +1048,8 @@ async function handleTelegramUpdate(request, env) {
           const wasAwaiting =
             state.awaiting_count || state.awaiting_utama || state.awaiting_outro;
           state.awaiting_count = false;
+          state.awaiting_main_request = "";
+          state.awaiting_outro_request = "";
           state.awaiting_utama = false;
           state.awaiting_outro = false;
           await writeTopicState(env, key, state);
@@ -1288,17 +1355,20 @@ async function handleTelegramUpdate(request, env) {
           "⏳ Render sebelumnya masih berjalan untuk topik ini. " +
           "Tunggu sampai video selesai terkirim, lalu ketik buatkan video lagi.";
 
-        const dispatchBatch = async (count, outroRequest = "") => {
+        const dispatchBatch = async (count, mainRequest = "", outroRequest = "") => {
           const outcome = await dispatchTopicBatch(env, {
             chatId,
             threadId,
             key,
             state: countState,
             count,
+            mainRequest,
             outroRequest,
           });
           if (outcome.status === "busy") {
             countState.awaiting_count = false;
+            countState.awaiting_main_request = "";
+            countState.awaiting_outro_request = "";
             await writeTopicState(env, key, countState);
             await sendTelegramMessage(env, chatId, RENDERING_BUSY_TEXT, threadId);
             return;
@@ -1333,6 +1403,9 @@ async function handleTelegramUpdate(request, env) {
             chatId,
             [
               `⏳ Permintaan diterima! Render ${count} video sedang berjalan di GitHub Actions...`,
+              ...(mainRequest
+                ? [`🎞️ Utama diminta: ${mainRequest}`]
+                : []),
               ...(outroRequest
                 ? [`🎬 Outro diminta: ${outroRequest}`]
                 : []),
@@ -1369,7 +1442,7 @@ async function handleTelegramUpdate(request, env) {
             return new Response("OK", { status: 200 });
           }
           if (buatkan.count) {
-            await dispatchBatch(buatkan.count, buatkan.outroRequest);
+            await dispatchBatch(buatkan.count, buatkan.mainRequest, buatkan.outroRequest);
             return new Response("OK", { status: 200 });
           }
           // Tanpa jumlah valid: saat render berjalan, beri tahu sibuk
@@ -1380,6 +1453,7 @@ async function handleTelegramUpdate(request, env) {
             return new Response("OK", { status: 200 });
           }
           countState.awaiting_count = true;
+          countState.awaiting_main_request = buatkan.mainRequest || "";
           countState.awaiting_outro_request = buatkan.outroRequest || "";
           countState.awaiting_utama = false;
           countState.awaiting_outro = false;
@@ -1398,6 +1472,7 @@ async function handleTelegramUpdate(request, env) {
           if (reply) {
             await dispatchBatch(
               reply.count,
+              reply.mainRequest || countState.awaiting_main_request || "",
               reply.outroRequest || countState.awaiting_outro_request || ""
             );
             return new Response("OK", { status: 200 });
