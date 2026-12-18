@@ -72,6 +72,7 @@ jobs:
           OUTRO_MIN_SECONDS: ${{ github.event.client_payload.meta.outro_min_seconds }}
           REQUESTED_AT: ${{ github.event.client_payload.meta.requested_at }}
           FILE_CODE: ${{ github.event.client_payload.meta.file_code }}
+          OUTRO_REQUEST: ${{ github.event.client_payload.meta.outro_request }}
           OUTRO_MAX_SECONDS: ${{ github.event.client_payload.meta.outro_max_seconds }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           THREAD_ID: ${{ github.event.client_payload.thread_id }}

@@ -57,7 +57,8 @@ tambahkan:
 Data per-batch (`chat_id`, `thread_id`, `topic_key`, `count`,
 `main_url`, `outro_url`, dan objek `meta` berisi
 `last_outro_id`, `last_outro_start`, `last_outro_duration`,
-`outro_min_seconds`, `outro_max_seconds`) dikirim lewat
+`outro_min_seconds`, `outro_max_seconds`, `file_code`,
+`outro_request`) dikirim lewat
 `client_payload` dari Worker, bukan dari secrets — inilah satu-satunya
 kontrak payload antara Worker, workflow, dan skrip Python. Field
 kecil dikelompokkan dalam `meta` karena GitHub membatasi
@@ -164,7 +165,11 @@ Untuk render batch dari folder, ketik `buatkan video` di topik: bot
 memeriksa folder Video Utama dan Outro sudah terisi, lalu meminta
 jumlah video (bilangan bulat 1–30) — render tidak pernah berjalan
 tanpa angka valid. Bentuk langsung `buatkan video 6` atau
-`buatkan 6 video` juga bisa. Balasan bukan angka saat bot menunggu
+`buatkan 6 video` juga bisa. Outro dapat diminta untuk batch itu
+saja dengan menambahkan `outro <nama-subfolder>`, mis.
+`buatkan video 6 outro metoo`, atau `buatkan video 12 outro campur`
+untuk bergiliran antar-subfolder produk di folder outro. Tanpa
+permintaan, outro dipilih acak dari seluruh folder outro. Balasan bukan angka saat bot menunggu
 jumlah akan ditolak dengan peringatan; perintah `/` apa pun
 membatalkan penantian jumlah lalu menjalankan perintah itu, dan
 `/batal` membatalkan penantian jumlah maupun link. Dispatch batch
@@ -209,12 +214,18 @@ dikirim langsung ke chat tidak diproses sama sekali.
 
 ## Perilaku render
 
-- Outro dipilih acak per video utama dengan aturan anti-ulang: outro
-  tidak sama dua kali berurutan (termasuk terhadap video terakhir
-  batch sebelumnya), dan bila outro yang sama terpakai lagi, titik
+- Outro dipilih per video utama tanpa mengubah cara stok utama
+  diambil. Tanpa permintaan, outro acak dari seluruh folder outro;
+  `outro <nama-subfolder>` membatasi pilihan ke subfolder produk
+  itu, dan `outro campur` bergiliran antar-subfolder produk tingkat
+  pertama. Dalam satu batch outro tidak berulang selama pool-nya
+  cukup. Bila pool habis dan outro yang sama terpakai lagi, titik
   potongnya berbeda minimal 1 detik dan durasinya berbeda minimal
-  0,5 detik dari pemakaian sebelumnya. Outro terakhir (id, titik
-  potong, durasi) dicatat Worker lewat `/mark-used`.
+  0,5 detik dari pemakaian terakhir file itu sendiri. Outro
+  terakhir (id, titik potong, durasi) dicatat Worker lewat
+  `/mark-used`. Nama subfolder produk ikut menjadi label pada nama
+  file hasil berkode, mis. `INF-A_METOO_20261218_101500_01.mp4`,
+  dan disebut pada caption Telegram.
 - Durasi potongan outro acak dalam rentang yang dapat diatur:
   bawaan global 3–5 detik (var `OUTRO_MIN_SECONDS`/`OUTRO_MAX_SECONDS`),
   dan tiap topik dapat menimpanya kapan pun dari Telegram dengan
