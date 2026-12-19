@@ -701,6 +701,160 @@ async function dispatchTopicBatch(
   return { status: "dispatched" };
 }
 
+// ---------------------------------------------------------------------------
+// Ringkasan stok semua topik/akun (topik RINGKASAN STOK)
+// Hemat kuota: KV hanya dibaca saat ringkasan diminta (indeks +
+// state tiap topik) dan ditulis hanya saat topik ringkasan dibuat
+// (sekali) + penanda tanggal ringkasan harian (1x/hari). Pendataan
+// folder Drive dilakukan GitHub Actions (stock_summary), bukan
+// Worker, dan tidak memicu render/generate apa pun.
+// ---------------------------------------------------------------------------
+const SUMMARY_TOPIC_KEY = "meta:summary_topic";
+const SUMMARY_LAST_KEY = "meta:summary_last_date";
+
+async function readSummaryTopic(env) {
+  if (!env.OUTRO_STORE) return null;
+  try {
+    const raw = await env.OUTRO_STORE.get(SUMMARY_TOPIC_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && parsed.chat_id && parsed.thread_id) return parsed;
+  } catch (err) {
+    console.error("Gagal membaca topik ringkasan:", err);
+  }
+  return null;
+}
+
+async function dispatchStockSummary(env, chatId, threadId) {
+  const gh = githubConfig(env);
+  if (!gh.owner || !gh.repo || !gh.pat) return { status: "config" };
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${gh.owner}/${gh.repo}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${gh.pat}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Telegram-Auto-Stitcher-Worker",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          event_type: "stock_summary",
+          client_payload: {
+            chat_id: String(chatId),
+            thread_id: threadId ? String(threadId) : "",
+            requested_at: String(Date.now()),
+          },
+        }),
+      }
+    );
+    const ok = response.status >= 200 && response.status < 300;
+    return {
+      status: ok ? "dispatched" : "failed",
+      httpStatus: response.status,
+      detail: ok ? "" : await response.text().catch(() => ""),
+    };
+  } catch (err) {
+    console.error("Dispatch ringkasan gagal:", err);
+    return { status: "failed", httpStatus: 0, detail: String(err) };
+  }
+}
+
+// Minta ringkasan: laporan dikirim ke topik ringkasan bila sudah
+// dibuat, selain itu ke topik tempat perintah diketik.
+async function requestStockSummary(env, chatId, threadId) {
+  const summaryTopic = await readSummaryTopic(env);
+  const targetChat = summaryTopic ? summaryTopic.chat_id : chatId;
+  const targetThread = summaryTopic ? summaryTopic.thread_id : threadId;
+  const outcome = await dispatchStockSummary(env, targetChat, targetThread);
+  if (outcome.status === "dispatched") {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      "📊 Ringkasan stok sedang dihitung (mendata folder semua akun)..." +
+        (summaryTopic && String(targetThread) !== String(threadId || "")
+          ? " Hasilnya dikirim ke topik RINGKASAN STOK."
+          : ""),
+      threadId
+    );
+  } else if (outcome.status === "config") {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      "❌ Ringkasan gagal: konfigurasi Worker belum lengkap (GITHUB_OWNER/GITHUB_REPO/GITHUB_PAT). Hubungi admin bot.",
+      threadId
+    );
+  } else {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      `❌ Ringkasan gagal dipicu (HTTP ${outcome.httpStatus}). Coba lagi sebentar lagi.`,
+      threadId
+    );
+  }
+  return outcome;
+}
+
+// Buat topik RINGKASAN STOK di grup ini lewat Bot API. Bot harus
+// admin dengan izin mengelola topik; bila ditolak Telegram,
+// swwer membuat topik manual lalu mengetik /daftarringkasan di sana.
+async function createSummaryTopic(env, chatId, threadId) {
+  const existing = await readSummaryTopic(env);
+  if (existing) {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      "ℹ️ Topik RINGKASAN STOK sudah ada. Ketik /ringkasan untuk memperbarui laporannya.",
+      threadId
+    );
+    return;
+  }
+  const token = (env.TELEGRAM_BOT_TOKEN || "").trim();
+  let data = null;
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${token}/createForumTopic`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, name: "RINGKASAN STOK" }),
+      }
+    );
+    data = await response.json().catch(() => null);
+  } catch (err) {
+    console.error("createForumTopic gagal:", err);
+  }
+  if (!data || !data.ok || !data.result || !data.result.message_thread_id) {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      [
+        "⚠️ Bot belum bisa membuat topik sendiri (perlu jadi admin dengan izin mengelola topik).",
+        "Cara manual: buat topik baru bernama RINGKASAN STOK, lalu di dalam topik itu ketik:",
+        "/daftarringkasan",
+      ].join("\n"),
+      threadId
+    );
+    return;
+  }
+  const newThreadId = String(data.result.message_thread_id);
+  await env.OUTRO_STORE.put(
+    SUMMARY_TOPIC_KEY,
+    JSON.stringify({ chat_id: String(chatId), thread_id: newThreadId })
+  );
+  await sendTelegramMessage(
+    env,
+    chatId,
+    [
+      "📊 Topik RINGKASAN STOK dibuat.",
+      "Di sini muncul total sisa stok utama + outro semua akun.",
+      "Ketik /ringkasan kapan pun untuk memperbarui; ringkasan juga dikirim otomatis tiap 05.00 WIB.",
+    ].join("\n"),
+    newThreadId
+  );
+  await requestStockSummary(env, chatId, newThreadId);
+}
+
 const USAGE_TEXT = [
   "🎬 Auto-Stitcher Cloud",
   "",
@@ -742,6 +896,8 @@ const USAGE_TEXT = [
   "/outrodurasi — atur rentang durasi outro topik ini, mis. /outrodurasi 3 5",
   "/jadwal — produksi terjadwal harian, mis. /jadwal 05:00 6",
   "/kode — kode akun untuk nama file hasil, mis. /kode INF-A",
+  "/ringkasan — total sisa stok utama+outro semua akun (topik RINGKASAN STOK)",
+  "/buattopikringkasan — buat topik RINGKASAN STOK di grup ini (sekali saja)",
   "/batal — batalkan proses yang sedang menunggu input",
   "/id — tampilkan chat ID dan thread ID chat ini",
 ].join("\n");
@@ -749,7 +905,7 @@ const USAGE_TEXT = [
 // Daftar perintah menu Telegram (tombol "/" di chat). Worker
 // memasangnya sendiri lewat setMyCommands saat versi berubah,
 // jadi menu selalu sinkron tanpa perlu BotFather.
-const COMMANDS_VERSION = "2026-12-13-kode";
+const COMMANDS_VERSION = "2026-12-19-ringkasan";
 const BOT_COMMANDS = [
   { command: "start", description: "Panduan penggunaan bot" },
   { command: "utama", description: "Atur folder Video Utama topik ini" },
@@ -761,6 +917,8 @@ const BOT_COMMANDS = [
   { command: "outrodurasi", description: "Atur rentang durasi outro topik ini" },
   { command: "jadwal", description: "Produksi terjadwal harian topik ini" },
   { command: "kode", description: "Kode akun untuk nama file hasil topik ini" },
+  { command: "ringkasan", description: "Total sisa stok semua akun" },
+  { command: "buattopikringkasan", description: "Buat topik RINGKASAN STOK (sekali)" },
   { command: "batal", description: "Batalkan proses yang sedang menunggu" },
   { command: "id", description: "Lihat ID chat dan topik ini" },
   { command: "help", description: "Panduan penggunaan bot" },
@@ -1004,6 +1162,55 @@ async function handleTelegramUpdate(request, env) {
             ].join("\n"),
             threadId
           );
+          return new Response("OK", { status: 200 });
+        }
+
+        if (name === "ringkasan") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          await requestStockSummary(env, chatId, threadId);
+          return new Response("OK", { status: 200 });
+        }
+
+        if (name === "buattopikringkasan") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          await createSummaryTopic(env, chatId, threadId);
+          return new Response("OK", { status: 200 });
+        }
+
+        if (name === "daftarringkasan") {
+          if (!env.OUTRO_STORE) {
+            await sendTelegramMessage(env, chatId, KV_MISSING_WARNING, threadId);
+            return new Response("OK", { status: 200 });
+          }
+          if (!threadId) {
+            await sendTelegramMessage(
+              env,
+              chatId,
+              "⚠️ Ketik /daftarringkasan di dalam topik RINGKASAN STOK, bukan di chat utama.",
+              threadId
+            );
+            return new Response("OK", { status: 200 });
+          }
+          await env.OUTRO_STORE.put(
+            SUMMARY_TOPIC_KEY,
+            JSON.stringify({ chat_id: String(chatId), thread_id: String(threadId) })
+          );
+          await sendTelegramMessage(
+            env,
+            chatId,
+            [
+              "✅ Topik ini terdaftar sebagai RINGKASAN STOK.",
+              "Ketik /ringkasan untuk memperbarui; ringkasan juga dikirim otomatis tiap 05.00 WIB.",
+            ].join("\n"),
+            threadId
+          );
+          await requestStockSummary(env, chatId, threadId);
           return new Response("OK", { status: 200 });
         }
 
@@ -1343,6 +1550,19 @@ async function handleTelegramUpdate(request, env) {
         return new Response("OK", { status: 200 });
       }
 
+      // Di topik RINGKASAN STOK, ketik "ringkasan" saja cukup.
+      if (/^ringkasan$/i.test(text.trim()) && env.OUTRO_STORE) {
+        const summaryTopic = await readSummaryTopic(env);
+        if (
+          summaryTopic &&
+          String(summaryTopic.chat_id) === String(chatId) &&
+          String(summaryTopic.thread_id) === String(threadId || "")
+        ) {
+          await requestStockSummary(env, chatId, threadId);
+          return new Response("OK", { status: 200 });
+        }
+      }
+
       // Pesan teks: perintah buatkan video / jumlah video / link Drive
       // mengikuti state awaiting_count, awaiting_utama/awaiting_outro, dan aturan 2 link.
       {
@@ -1633,6 +1853,29 @@ async function handleScheduledTasks(env) {
   const reminderSlot =
     minuteWIB < 5 && [5, 12, 19].includes(hourWIB);
   const message = reminderMessageForHour(hourWIB);
+  // Ringkasan stok harian 05.00 WIB ke topik RINGKASAN STOK.
+  // Hanya mendata stok, tidak memicu generate; 1 tulisan KV/hari
+  // untuk penanda tanggal agar tidak terkirim berulang.
+  if (minuteWIB < 5 && hourWIB === 5) {
+    try {
+      const summaryTopic = await readSummaryTopic(env);
+      if (summaryTopic) {
+        const last = await env.OUTRO_STORE.get(SUMMARY_LAST_KEY);
+        if (last !== today) {
+          const outcome = await dispatchStockSummary(
+            env,
+            summaryTopic.chat_id,
+            summaryTopic.thread_id
+          );
+          if (outcome.status === "dispatched") {
+            await env.OUTRO_STORE.put(SUMMARY_LAST_KEY, today);
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Ringkasan harian gagal:", err);
+    }
+  }
   const topicKeys = await listTopicKeys(env);
   for (const entryName of topicKeys) {
     const entry = { name: entryName };
@@ -1753,6 +1996,49 @@ async function handleUsedFiles(request, env) {
   return jsonResponse({ ok: true, used_files: state.used_files });
 }
 
+// Daftar state semua topik untuk skrip ringkasan stok di GitHub
+// Actions. Hanya field yang dibutuhkan laporan; auth sama dengan
+// /mark-used. KV dibaca hanya saat ringkasan diminta.
+async function handleTopicsState(request, env) {
+  if (!env.OUTRO_STORE) {
+    return jsonResponse({ ok: false, error: "OUTRO_STORE belum terpasang" }, 503);
+  }
+  if (!env.MARK_USED_SECRET) {
+    return jsonResponse(
+      { ok: false, error: "MARK_USED_SECRET belum dipasang di Worker" },
+      503
+    );
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerSecret = authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  const providedSecret =
+    bearerSecret || request.headers.get("X-Mark-Used-Secret") || "";
+  if (!timingSafeEqual(providedSecret, env.MARK_USED_SECRET)) {
+    return jsonResponse({ ok: false, error: "secret tidak valid" }, 401);
+  }
+  const topicKeys = await listTopicKeys(env);
+  const topics = [];
+  for (const entryName of topicKeys) {
+    const parts = entryName.split(":");
+    if (parts.length < 3) continue;
+    const state = parseTopicState(await env.OUTRO_STORE.get(entryName));
+    topics.push({
+      topic_key: entryName,
+      chat_id: parts[1],
+      thread_id: parts[2] === "general" ? "" : parts[2],
+      file_code: state.file_code,
+      main_url: state.main_url,
+      outro_url: state.outro_url,
+      used_files: state.used_files,
+      schedule_time: state.schedule_time,
+      schedule_count: state.schedule_count,
+    });
+  }
+  return jsonResponse({ ok: true, topics });
+}
+
 async function handleMarkUsed(request, env) {
   if (!env.OUTRO_STORE) {
     return jsonResponse({ ok: false, error: "OUTRO_STORE belum terpasang" }, 503);
@@ -1846,6 +2132,14 @@ export default {
         return await handleUsedFiles(request, env);
       } catch (err) {
         console.error("Used-files error:", err);
+        return jsonResponse({ ok: false, error: "error internal" }, 500);
+      }
+    }
+    if (pathname === "/topics-state") {
+      try {
+        return await handleTopicsState(request, env);
+      } catch (err) {
+        console.error("Topics-state error:", err);
         return jsonResponse({ ok: false, error: "error internal" }, 500);
       }
     }

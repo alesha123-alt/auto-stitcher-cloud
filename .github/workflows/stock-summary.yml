@@ -1,0 +1,42 @@
+name: Ringkasan Stok
+
+on:
+  repository_dispatch:
+    types: [stock_summary]
+
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Satu ringkasan pada satu waktu; permintaan berikutnya antre.
+    concurrency:
+      group: stock-summary
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Siapkan Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache paket pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-gdown-requests-py312-v1
+
+      - name: Instal dependensi Python
+        run: pip install gdown requests
+
+      - name: Hitung ringkasan stok dan kirim ke Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          MARK_USED_SECRET: ${{ secrets.MARK_USED_SECRET }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          THREAD_ID: ${{ github.event.client_payload.thread_id }}
+        run: |
+          echo "::add-mask::$CHAT_ID"
+          python scripts/stock_summary.py
